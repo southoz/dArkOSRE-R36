@@ -77,14 +77,77 @@ def resolution(aspect):
     return "%dx%d" % (yres * 4 // 3, yres)
 
 
+def find_mupen_pid(exclude=None):
+    """Find the real emulator process, even behind a wrapper script.
+
+    If /opt/mupen64plus/mupen64plus is a wrapper that execs/spawns the
+    real binary and exits, the Popen child dies instantly while the
+    game keeps running orphaned - EmulationStation then returns to its
+    menu and BOTH take input and sound. Track by /proc instead.
+    """
+    best = None
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == exclude or int(name) == os.getpid():
+            continue
+        try:
+            parts = open("/proc/%s/cmdline" % name, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if parts and (parts[0].endswith(b"mupen64plus") or b"--plugindir" in parts):
+            if b"rice" in b" ".join(parts).lower() or best is None:
+                best = int(name)
+    return best
+
+
+class EmuProc:
+    """Minimal Popen-like handle around a pid (adopted or direct)."""
+
+    def __init__(self, pid, popen=None):
+        self.pid, self._popen = pid, popen
+
+    def poll(self):
+        if self._popen is not None:
+            return self._popen.poll()
+        try:
+            state = open("/proc/%d/stat" % self.pid).read().rsplit(") ", 1)[1][0]
+        except OSError:
+            return 0
+        return 0 if state == "Z" else None
+
+    def send_signal(self, sig):
+        os.kill(self.pid, sig)
+
+    def kill(self):
+        os.kill(self.pid, signal.SIGKILL)
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.time() + timeout
+        while self.poll() is None:
+            if deadline and time.time() > deadline:
+                raise subprocess.TimeoutExpired("mupen64plus", timeout)
+            time.sleep(0.05)
+        if self._popen is not None:
+            return self._popen.wait()
+        return 0
+
+
 def start_emulator(game, aspect):
-    return subprocess.Popen([
+    popen = subprocess.Popen([
         "/opt/mupen64plus/mupen64plus", "--fullscreen",
         "--resolution", resolution(aspect),
         "--plugindir", "/opt/mupen64plus",
         "--gfx", "mupen64plus-video-rice.so",
         "--corelib", "/opt/mupen64plus/libmupen64plus.so.2",
         "--datadir", "/opt/mupen64plus", game])
+    time.sleep(0.3)
+    if popen.poll() is not None:
+        # Wrapper exited: adopt the real binary if one is running.
+        adopted = find_mupen_pid(exclude=popen.pid)
+        if adopted:
+            debug("adopted emulator pid %d (wrapper exited)" % adopted)
+            return EmuProc(adopted)
+        debug("emulator exited immediately (rc=%s)" % popen.returncode)
+    return EmuProc(popen.pid, popen)
 
 
 def stop_gracefully(proc):
@@ -162,7 +225,14 @@ def main():
     combo_armed = True
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    while proc.poll() is None:
+    while True:
+        if proc.poll() is not None:
+            adopted = find_mupen_pid()
+            if adopted and adopted != proc.pid:
+                debug("adopting emulator pid %d" % adopted)
+                proc = EmuProc(adopted)
+            else:
+                break
         fn_pressed = False
         if use_evdev:
             data = dev.read(EV_SIZE)
