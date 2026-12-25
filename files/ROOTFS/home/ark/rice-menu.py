@@ -13,11 +13,39 @@ Prints one line on exit: "launch <preset> <aspect>" | "fps" |
 "deletesave" | "quit". Exit 2 = no input device found (caller should
 launch with saved settings instead of hanging).
 """
+import atexit
+import fcntl
 import os
 import select
 import time
 import struct
 import sys
+
+# EVIOCGRAB / EVIOCG...: exclusive input like RetroArch/ES do. Without
+# this, the kernel delivers every pad event to *all* readers (menu,
+# EmulationStation, SDL/Rice) at the same time.
+EVIOCGRAB, EVIOCUNGRAB = 0x4601, 0x4600
+_GRABBED = []
+
+
+def grab(dev):
+    try:
+        fcntl.ioctl(dev.fileno(), EVIOCGRAB, 1)
+        _GRABBED.append(dev)
+    except OSError:
+        pass  # e.g. test FIFOs: grab is best-effort, never fatal
+
+
+def _release_all():
+    for dev in _GRABBED:
+        try:
+            fcntl.ioctl(dev.fileno(), EVIOCUNGRAB, 1)
+        except OSError:
+            pass
+    _GRABBED.clear()
+
+
+atexit.register(_release_all)
 
 JS_FMT = "<llhBB"  # timeval, value, type, number
 JS_SIZE = struct.calcsize(JS_FMT)
@@ -132,6 +160,11 @@ class FB:
     def flush(self):
         os.pwrite(self.fd, bytes(self.buf), 0)
 
+    def clear(self):
+        """Blacken the framebuffer so no menu frame survives into the game."""
+        self.buf[:] = b"\x00" * len(self.buf)
+        self.flush()
+
     def render_menu(self, items, sel, preset, aspect, game):
         BG, PANEL, HDR = (24, 24, 24), (34, 34, 36), (20, 20, 22)
         SEL, WHITE, DIM, ACC = (47, 111, 189), (255, 255, 255), (140, 140, 140), (125, 179, 232)
@@ -186,7 +219,9 @@ def main():
     ev_devs, js_devs = [], []
     for dev in EV_DEVS:
         try:
-            ev_devs.append((dev, open(dev, "rb", buffering=0)))
+            handle = open(dev, "rb", buffering=0)
+            ev_devs.append((dev, handle))
+            grab(handle)  # exclusive: game/ES stop seeing the pad now
             debug("opened evdev %s" % dev)
         except OSError as e:
             debug("open evdev %s failed: %s" % (dev, e))
@@ -205,6 +240,7 @@ def main():
         tty_in = None
     try:
         fb = FB()
+        atexit.register(fb.clear)  # never leave menu pixels behind
     except Exception:
         fb = None  # Fall back to ANSI text on /dev/tty1.
 

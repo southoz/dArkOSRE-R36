@@ -98,6 +98,28 @@ def stop_gracefully(proc):
         proc.wait()
 
 
+def is_stopped(proc):
+    """True only if the process is really in state T (stopped)."""
+    try:
+        return open("/proc/%d/stat" % proc.pid).read().rsplit(") ", 1)[1][0] == "T"
+    except OSError:
+        return False
+
+
+def freeze(proc):
+    """SIGSTOP and verify. Returns True if the emulator is really frozen."""
+    for _ in range(5):
+        if proc.poll() is not None:
+            return False
+        proc.send_signal(signal.SIGSTOP)
+        time.sleep(0.1)
+        if is_stopped(proc):
+            debug("emulator %d stopped" % proc.pid)
+            return True
+    debug("emulator %d did NOT stop" % proc.pid)
+    return False
+
+
 def run_menu(game, preset, aspect):
     env = dict(os.environ, RICE_PRESET=preset, RICE_ASPECT=aspect,
                RICE_GAME=os.path.basename(game), RICE_IN_GAME="1")
@@ -176,10 +198,15 @@ def main():
         held = held & set(shoulders)  # only L/R matter
         if (fn_pressed or (held >= set(shoulders) and combo_armed)):
             combo_armed = False
-            proc.send_signal(signal.SIGSTOP)
+            frozen = freeze(proc)
             action, preset, aspect = run_menu(game, preset, aspect)
-            if action == "resume":
+            if action == "resume" and frozen:
                 proc.send_signal(signal.SIGCONT)
+            elif action == "resume":
+                # Freeze failed: do not resume a half-running game under
+                # a menu; restart cleanly instead.
+                stop_gracefully(proc)
+                proc = start_emulator(game, aspect)
             elif action == "quit":
                 stop_gracefully(proc)
                 break
