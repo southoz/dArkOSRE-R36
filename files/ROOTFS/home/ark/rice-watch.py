@@ -22,14 +22,18 @@ import time
 JS_FMT = "<llhBB"
 JS_SIZE = struct.calcsize(JS_FMT)
 EV_BUTTON = 0x01
-BTN_L, BTN_R = 6, 7  # jsdev indices (fallback)
+# Shoulder jsdev indices on the GO-Super pad (confirmed in
+# rice-debug.log: js num=4 on L press): L=4, R=5, L2=6, R2=7.
+# The old BTN_L/BTN_R=6,7 mapped L2/R2 only, so jsdev L/R never
+# matched. Normalize both interfaces to 'L'/'R' sides below.
+JS_L_SIDE, JS_R_SIDE = (4, 6), (5, 7)
 # evdev (linux/input.h): kernel 4.4 uses a 32-bit timeval, so
 # struct input_event is 16 bytes ("<iiHHi"), NOT 24. Parsing 24
 # misaligns every second event (seen in rice-debug.log).
 EV_FMT = "<iiHHi"
 EV_SIZE = struct.calcsize(EV_FMT)
 EV_KEY = 0x01
-EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
+EVDEV_L_SIDE, EVDEV_R_SIDE = (310, 306), (311, 307)  # BTN_TL/TL2, BTN_TR/TR2
 # FN / guide button: jsdev index 16 (input_menu_toggle_btn in RA's
 # autoconfig, "guide" in Kodi's). Its evdev code is board-dependent:
 # confirmed on the R36 Max GO-Super pad as 705 (BTN_TRIGGER_HAPPY2)
@@ -260,7 +264,9 @@ def main():
     combo_armed = True
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    shoulders = (EVDEV_L, EVDEV_R)  # js L/R are remapped to these below
+    # held tracks shoulder *sides* ('L'/'R'), normalized from evdev
+    # and jsdev; any left + any right shoulder held together triggers.
+    shoulders = ("L", "R")
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -293,6 +299,7 @@ def main():
                     debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
                     if value == 1 and num in EVDEV_FN:
                         fn_pressed = True  # FN: single press opens the menu
+                    side = "L" if num in EVDEV_L_SIDE else "R" if num in EVDEV_R_SIDE else None
                 else:
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data[off:off + size])
                     if ev_type != EV_BUTTON:
@@ -300,15 +307,13 @@ def main():
                     debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if value == 1 and num == JS_FN:
                         fn_pressed = True  # FN: single press opens the menu
-                    if num == BTN_L:
-                        num = EVDEV_L
-                    elif num == BTN_R:
-                        num = EVDEV_R
+                    side = "L" if num in JS_L_SIDE else "R" if num in JS_R_SIDE else None
+                if side is None:
+                    continue  # only shoulders matter for the combo
                 if value == 1:
-                    held.add(num)
+                    held.add(side)
                 else:
-                    held.discard(num)
-        held = held & set(shoulders)  # only L/R matter
+                    held.discard(side)
         if (fn_pressed or (held >= set(shoulders) and combo_armed)):
             combo_armed = False
             debug("trigger: opening menu (fn=%s held=%s)" % (fn_pressed, sorted(held)))
