@@ -18,17 +18,31 @@ import sys
 
 JS_FMT = "<llhBB"  # timeval, value, type, number
 JS_SIZE = struct.calcsize(JS_FMT)
-EV_BUTTON = 0x01
-# Digital D-pad / buttons only (es_input.cfg, GO-Super Gamepad).
-# Axes 0-3 are analog sticks and are deliberately ignored.
+EV_BUTTON, EV_AXIS = 0x01, 0x02
+# Digital input only. The pad's D-pad may be either buttons (8/9 in
+# es_input.cfg) or a digital hat on axes 4 (X) / 5 (Y) — many of these
+# boards use the hat form, which is why button-only handling failed.
+# Analog stick axes 0-3 are deliberately ignored: they move gradually,
+# while hat axes snap straight to -32767 / 0 / 32767.
 BTN_UP, BTN_DOWN = 8, 9
-BTN_SELECT = (0, 1)  # B, A
+BTN_SELECT = (0, 1, 2, 3)  # B, A, Y, X
+HAT_X, HAT_Y = 4, 5
+DEBUG_LOG = os.path.join(os.path.expanduser("~"),
+                         ".config/mupen64plus/rice-debug.log")
 
 TTY = os.environ.get("RICE_TTY", "/dev/tty1")
-JS_DEV = os.environ.get("RICE_JS_DEV") or next(
-    (f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")),
-    None,
-)
+JS_DEVS = [os.environ["RICE_JS_DEV"]] if os.environ.get("RICE_JS_DEV") else [
+    f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")]
+
+
+def debug(msg):
+    try:
+        if os.path.exists(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > 65536:
+            open(DEBUG_LOG, "w").close()
+        with open(DEBUG_LOG, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except OSError:
+        pass
 
 
 DESCRIPTIONS = {
@@ -152,11 +166,14 @@ def draw(lines, sel):
 
 
 def main():
-    if not JS_DEV:
-        return 2
-    try:
-        js = open(JS_DEV, "rb", buffering=0)
-    except OSError:
+    js_devs = []
+    for dev in JS_DEVS:
+        try:
+            js_devs.append((dev, open(dev, "rb", buffering=0)))
+            debug("opened %s" % dev)
+        except OSError as e:
+            debug("open %s failed: %s" % (dev, e))
+    if not js_devs:
         return 2
     try:
         tty_in = open(TTY, "rb", buffering=0)
@@ -169,8 +186,10 @@ def main():
 
     preset = os.environ.get("RICE_PRESET", "balanced")
     aspect = os.environ.get("RICE_ASPECT", "43")
+    in_game = bool(os.environ.get("RICE_IN_GAME"))
     items = [
-        ("launch", "Launch game"),
+        ("launch", "Restart with new settings" if in_game else "Launch game"),
+    ] + ([("resume", "Resume game")] if in_game else []) + [
         ("performance", "Performance (fastest)"),
         ("balanced", "Balanced (default)"),
         ("compatibility", "Compatibility (slowest)"),
@@ -199,6 +218,8 @@ def main():
     def activate():
         nonlocal sel, preset, aspect
         key = items[sel][0]
+        if key == "resume":
+            print("resume"); return 0
         if key in ("performance", "balanced", "compatibility", "visual"):
             preset = key
         elif key == "aspect":
@@ -231,18 +252,22 @@ def main():
         render()
         return None
 
+    hat_locked = False  # hat must return to centre before next move
+
     def poll(confirm=False):
         """Wait for one move/select; return True on select, 'up'/'down' on move."""
+        nonlocal hat_locked
         while True:
-            fds = [js] + ([tty_in] if tty_in else [])
+            fds = [f for _, f in js_devs] + ([tty_in] if tty_in else [])
             r, _, _ = select.select(fds, [], [], 0.1)
             for fd in r:
-                if fd is js:
-                    data = js.read(JS_SIZE)
+                if fd in (f for _, f in js_devs):
+                    data = fd.read(JS_SIZE)
                     if len(data) < JS_SIZE:
                         time.sleep(0.05)  # EOF/short read; never on a real js device
                         continue
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
+                    debug("ev type=%d num=%d value=%d" % (ev_type, num, value))
                     if ev_type == EV_BUTTON and value == 1:  # edge only
                         if num == BTN_UP:
                             return "up"
@@ -250,7 +275,14 @@ def main():
                             return "down"
                         if num in BTN_SELECT:
                             return True
-                    # All axis events (analog sticks) ignored on purpose.
+                    elif ev_type == EV_AXIS and num == HAT_Y:
+                        # Digital hat: snaps to extremes, needs re-centring.
+                        if abs(value) > 10000 and not hat_locked:
+                            hat_locked = True
+                            return "down" if value > 0 else "up"
+                        if abs(value) < 10000:
+                            hat_locked = False
+                    # Analog stick axes (0-3) and hat X (4) ignored on purpose.
                 else:  # keyboard fallback
                     data = fd.read(16)
                     if b"\x1b[A" in data or data in (b"w", b"W", b"k", b"K"):
@@ -261,8 +293,6 @@ def main():
                         return True
                     if data in (b"q", b"Q", b"\x1b"):
                         return "quit"
-            if not confirm:
-                pass
 
     render()
     while True:
