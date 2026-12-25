@@ -108,14 +108,19 @@ if [[ $1 == "standalone-Rice" ]]; then
       /opt/mupen64plus/mupen64plus --resolution "700x500" --plugindir /opt/mupen64plus --gfx mupen64plus-video-rice.so --corelib /opt/mupen64plus/libmupen64plus.so.2 --datadir /opt/mupen64plus "$game"
     else
       # Fit 4:3 into the panel without cropping: use the smaller of
-      # width-based (xres x xres*3/4) and height-based (yres*4/3 x yres).
-      # Square panel (720x720) -> 720x540; 16:9 (1280x720) -> 960x720.
+      # width-based (xres x xres*3/4) and height-based (yres*4/3 x yres),
+      # then cap at 640x480: the Mali-450 fillrate is the bottleneck in
+      # open areas (GoldenEye), 640x480 is ~29% less fill than 720x540.
       if (( xres * 3 < yres * 4 )); then
         ricewidthhack=${xres}
         riceheighthack=$((xres * 3 / 4))
       else
         ricewidthhack=$((yres * 4 / 3))
         riceheighthack=${yres}
+      fi
+      if (( ricewidthhack > 640 )); then
+        ricewidthhack=640
+        riceheighthack=480
       fi
       /opt/mupen64plus/mupen64plus --fullscreen --resolution "${ricewidthhack}x${riceheighthack}" --plugindir /opt/mupen64plus --gfx mupen64plus-video-rice.so --corelib /opt/mupen64plus/libmupen64plus.so.2 --datadir /opt/mupen64plus "$game"
     fi
