@@ -85,8 +85,8 @@ fi
 if [[ $1 == "standalone-Rice-Menu" ]]; then
   # Slim pre-launch UI (dialog on /dev/tty1): presets + aspect, edits
   # mupen64plus.cfg and writes rice-state. Exit 1 = user cancelled.
-  if [ -x /usr/local/bin/rice-menu.sh ]; then
-    /usr/local/bin/rice-menu.sh "$game" || exit 0
+  if [ -x /home/ark/rice-menu.sh ]; then
+    /home/ark/rice-menu.sh "$game" || exit 0
     ASPECT=43
     [ -f /home/ark/.config/mupen64plus/rice-state ] && . /home/ark/.config/mupen64plus/rice-state 2>/dev/null
     if [ "${ASPECT:-43}" = wide ]; then
