@@ -47,7 +47,9 @@ def _release_all():
 
 atexit.register(_release_all)
 
-JS_FMT = "<llhBB"  # timeval, value, type, number
+# Kernel 4.4 32-bit timeval: sec/usec (ints), value, type, number
+# = 12 bytes. "<llhBB" (20 bytes) misaligned every js event.
+JS_FMT = "<iihBB"  # timeval, value, type, number
 JS_SIZE = struct.calcsize(JS_FMT)
 EV_BUTTON, EV_AXIS = 0x01, 0x02
 # Digital input only. The pad's D-pad may be either buttons (8/9 in

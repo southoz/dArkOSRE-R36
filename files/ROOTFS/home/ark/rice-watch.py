@@ -19,7 +19,11 @@ import subprocess
 import sys
 import time
 
-JS_FMT = "<llhBB"
+# Kernel 4.4 uses a 32-bit timeval here too: js_event is
+# sec/usec (ints), value (short), type, number = 12 bytes.
+# "<llhBB" (20 bytes) misaligned every event on device: axis
+# values showed up as button events in rice-debug.log.
+JS_FMT = "<iihBB"
 JS_SIZE = struct.calcsize(JS_FMT)
 EV_BUTTON = 0x01
 # Shoulder jsdev indices on the GO-Super pad (confirmed in
