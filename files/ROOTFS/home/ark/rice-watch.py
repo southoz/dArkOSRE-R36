@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Supervisor for standalone-Rice: in-game menu via L+R combo.
 
-Rice has no in-game menu, but the pad's L+R (buttons 6 and 7) is not
-bound to any core hotkey. This watches /dev/input/js0; on L+R it
-freezes the emulator (SIGSTOP), runs rice-menu.py as an overlay,
-then resumes (SIGCONT) or restarts the emulator with new settings.
+Rice has no in-game menu, but the pad's FN button (jsdev 16, RA's
+input_menu_toggle_btn) is not bound to any core hotkey. This watches
+evdev; on FN (or the L+R fallback) it freezes the emulator (SIGSTOP),
+runs rice-menu.py as an overlay, then resumes (SIGCONT) or restarts
+the emulator with new settings.
 
 Usage: rice-watch.py <game-path>
 Preset/aspect changes need a restart (Rice reads them at launch);
@@ -26,6 +27,22 @@ EV_FMT = "<llHHi"
 EV_SIZE = struct.calcsize(EV_FMT)
 EV_KEY = 0x01
 EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
+# FN / guide button: jsdev index 16 (input_menu_toggle_btn in RA's
+# autoconfig, "guide" in Kodi's). Its evdev code is board-dependent:
+# accept KEY_FN (464) and BTN_GUIDE (699), log everything to the
+# debug file so the real code can be confirmed on device.
+JS_FN = 16
+EVDEV_FN = (464, 699)  # KEY_FN, BTN_GUIDE
+DEBUG_LOG = os.path.expanduser("~/.config/mupen64plus/rice-debug.log")
+
+
+def debug(msg):
+    try:
+        with open(DEBUG_LOG, "a") as f:
+            f.write("%s watch %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except OSError:
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(os.path.expanduser("~"), ".config/mupen64plus/mupen64plus.cfg")
 STATE = CFG[:-4] + "-state" if False else os.path.join(
@@ -124,14 +141,18 @@ def main():
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
     while proc.poll() is None:
+        fn_pressed = False
         if use_evdev:
             data = dev.read(EV_SIZE)
             if len(data) < EV_SIZE:
                 time.sleep(0.02)
                 continue
             _, _, ev_type, num, value = struct.unpack(EV_FMT, data)
+            debug("evdev type=%d code=%d value=%d" % (ev_type, num, value))
             if ev_type != EV_KEY:
                 continue
+            if value == 1 and num in EVDEV_FN:
+                fn_pressed = True  # FN: single press opens the menu
             if value == 1:
                 held.add(num)
             else:
@@ -142,15 +163,18 @@ def main():
                 time.sleep(0.02)
                 continue
             _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
+            debug("js type=%d num=%d value=%d" % (ev_type, num, value))
             if ev_type != EV_BUTTON:
                 continue
+            if value == 1 and num == JS_FN:
+                fn_pressed = True
             if value == 1:
                 held.add(num)
             else:
                 held.discard(num)
         shoulders = (EVDEV_L, EVDEV_R) if use_evdev else (BTN_L, BTN_R)
         held = held & set(shoulders)  # only L/R matter
-        if held >= set(shoulders) and combo_armed:
+        if (fn_pressed or (held >= set(shoulders) and combo_armed)):
             combo_armed = False
             proc.send_signal(signal.SIGSTOP)
             action, preset, aspect = run_menu(game, preset, aspect)
