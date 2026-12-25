@@ -239,16 +239,19 @@ def main():
             debug("opened evdev %s (%s)" % (path, _dev_name(path)))
         except OSError as e:
             debug("open evdev %s failed: %s" % (path, e))
-    if not devs:
-        js_dev = os.environ.get("RICE_JS_DEV") or next(
-            (f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")),
-            None)
-        if js_dev:
-            try:
-                devs.append((os.open(js_dev, os.O_RDONLY | os.O_NONBLOCK), js_dev, "js"))
-                debug("opened jsdev %s" % js_dev)
-            except OSError as e:
-                debug("open jsdev %s failed: %s" % (js_dev, e))
+    # Also watch jsdev in parallel: FN arrived on evdev only once in
+    # testing (code 705); as a joystick button (index 16) it may be
+    # the reliable source. Both feed the same trigger logic below.
+    if not os.environ.get("RICE_EVDEV_DEV"):
+        js_paths = [os.environ["RICE_JS_DEV"]] if os.environ.get("RICE_JS_DEV") else \
+            [f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")]
+        for js_path in js_paths:
+            if os.path.exists(js_path):
+                try:
+                    devs.append((os.open(js_path, os.O_RDONLY | os.O_NONBLOCK), js_path, "js"))
+                    debug("opened jsdev %s" % js_path)
+                except OSError as e:
+                    debug("open jsdev %s failed: %s" % (js_path, e))
     if not devs:
         debug("no input device: plain launch, no supervisor")
         proc = start_emulator(game, load_state()[1])
@@ -257,7 +260,7 @@ def main():
     combo_armed = True
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    shoulders = (EVDEV_L, EVDEV_R) if any(k == "ev" for _, _, k in devs) else (BTN_L, BTN_R)
+    shoulders = (EVDEV_L, EVDEV_R)  # js L/R are remapped to these below
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -292,11 +295,15 @@ def main():
                         fn_pressed = True  # FN: single press opens the menu
                 else:
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data[off:off + size])
-                    debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if ev_type != EV_BUTTON:
-                        continue
+                        continue  # axes: no log, no handling
+                    debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if value == 1 and num == JS_FN:
-                        fn_pressed = True
+                        fn_pressed = True  # FN: single press opens the menu
+                    if num == BTN_L:
+                        num = EVDEV_L
+                    elif num == BTN_R:
+                        num = EVDEV_R
                 if value == 1:
                     held.add(num)
                 else:
