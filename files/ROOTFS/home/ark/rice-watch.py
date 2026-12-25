@@ -32,10 +32,10 @@ EV_KEY = 0x01
 EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
 # FN / guide button: jsdev index 16 (input_menu_toggle_btn in RA's
 # autoconfig, "guide" in Kodi's). Its evdev code is board-dependent:
-# accept KEY_FN (464) and BTN_GUIDE (699), log everything to the
-# debug file so the real code can be confirmed on device.
+# confirmed on the R36 Max GO-Super pad as 705 (BTN_TRIGGER_HAPPY2)
+# from rice-debug.log; keep KEY_FN (464) and BTN_GUIDE (699) too.
 JS_FN = 16
-EVDEV_FN = (464, 699)  # KEY_FN, BTN_GUIDE
+EVDEV_FN = (464, 699, 705)  # KEY_FN, BTN_GUIDE, TRIGGER_HAPPY2
 # Absolute path: expanduser("~") silently fails (and debug() swallows
 # the error) when HOME is unset, which hid every failure so far.
 DEBUG_LOG = "/home/ark/.config/mupen64plus/rice-debug.log"
