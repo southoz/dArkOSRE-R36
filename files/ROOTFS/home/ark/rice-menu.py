@@ -104,6 +104,12 @@ FB_DEV = os.environ.get("RICE_FB_DEV", "/dev/fb0")
 
 
 def _sysint(name, default=None):
+    override = os.environ.get("RICE_FB_" + name.upper())
+    if override:
+        try:
+            return int(override)
+        except ValueError:
+            pass
     try:
         return int(open("/sys/class/graphics/fb0/" + name).read().strip())
     except (OSError, ValueError):
@@ -166,6 +172,21 @@ class FB:
     def flush(self):
         os.pwrite(self.fd, bytes(self.buf), 0)
 
+    def probe(self):
+        """Prove the framebuffer is readable/writable memory we can see.
+
+        If writes cannot be read back, the menu would be invisible while
+        still consuming input and acting (presets, deletesave, launch).
+        Refuse to run in that case: raise, caller exits without grabbing
+        input and without any side effects.
+        """
+        test = self.pack((255, 0, 0)).to_bytes(self.bytespp, "little")
+        os.pwrite(self.fd, test, 0)
+        got = os.pread(self.fd, self.bytespp, 0)
+        if got != test:
+            raise OSError("framebuffer write not readable back")
+        self.clear()
+
     def clear(self):
         """Blacken the framebuffer so no menu frame survives into the game."""
         self.buf[:] = self.pack((0, 0, 0)).to_bytes(self.bytespp, "little") * (self.w * self.h)
@@ -210,25 +231,14 @@ class FB:
         self.flush()
 
 
-def draw(lines, sel):
-    out = ["\x1b[H\x1b[2J", "\x1b[?25l"]
-    for i, line in enumerate(lines):
-        out.append("\x1b[%d;1H%s" % (i + 1, line))
-    out.append("\x1b[?25h")
-    with open(TTY, "w") as tty:
-        tty.write("".join(out))
-
-
 def main():
     # RetroArch-style input first: evdev. Only if no event device opens
     # do we fall back to the jsdev protocol (used by host-side tests).
     ev_devs, js_devs = [], []
     for dev in EV_DEVS:
         try:
-            handle = open(dev, "rb", buffering=0)
-            ev_devs.append((dev, handle))
-            grab(handle)  # exclusive: game/ES stop seeing the pad now
-            debug("opened evdev %s" % dev)
+            ev_devs.append((dev, open(dev, "rb", buffering=0)))
+            debug("opened evdev %s" % dev)  # NOT grabbed yet: see below
         except OSError as e:
             debug("open evdev %s failed: %s" % (dev, e))
     if not ev_devs:
@@ -244,11 +254,16 @@ def main():
         tty_in = open(TTY, "rb", buffering=0)
     except OSError:
         tty_in = None
+    # Fail-safe: prove the framebuffer is visible memory BEFORE taking
+    # any input. If rendering is unusable, exit 2 with no grab, no
+    # side effects: the caller launches/resumes with saved settings.
     try:
         fb = FB()
+        fb.probe()
         atexit.register(fb.clear)  # never leave menu pixels behind
-    except Exception:
-        fb = None  # Fall back to ANSI text on /dev/tty1.
+    except Exception as e:
+        debug("framebuffer unusable: %s" % e)
+        return 2
 
     preset = os.environ.get("RICE_PRESET", "balanced")
     aspect = os.environ.get("RICE_ASPECT", "43")
@@ -268,18 +283,9 @@ def main():
     sel = 0
 
     def render():
-        if fb:
-            fb.render_menu(items, sel, preset, aspect, os.environ.get("RICE_GAME", "no game"))
-            return
-        aspect_label = "4:3 fit" if aspect == "43" else "Widescreen (full panel)"
-        lines = ["Rice N64 - %s" % os.environ.get("RICE_GAME", "no game"),
-                 "Preset: %s   Aspect: %s" % (preset, aspect_label), ""]
-        for i, (key, label) in enumerate(items):
-            mark = "*" if key == preset else " "
-            lines.append(("%s %s %s" % (">" if i == sel else " ", mark, label))[:70])
-        lines.append("")
-        lines.append("D-pad: move    A/B: select")
-        draw(lines, sel)
+        # Framebuffer is proven usable (probe above); no tty fallback:
+        # an invisible menu must never take input or act.
+        fb.render_menu(items, sel, preset, aspect, os.environ.get("RICE_GAME", "no game"))
 
     def activate():
         nonlocal sel, preset, aspect
@@ -296,12 +302,7 @@ def main():
             # Confirm sub-screen: same navigation, two choices.
             c = 0
             while True:
-                if fb:
-                    fb.render_confirm(c, os.environ.get("RICE_GAME", ""))
-                else:
-                    draw(["Delete save for %s?" % os.environ.get("RICE_GAME", ""),
-                          "", "> Yes" if c == 0 else "  Yes", "> No" if c == 1 else "  No",
-                          "", "D-pad: move    A/B: select"], c)
+                fb.render_confirm(c, os.environ.get("RICE_GAME", ""))
                 ev = poll()
                 if ev in ("up", "down"):
                     c ^= 1
@@ -376,6 +377,9 @@ def main():
                         return "quit"
 
     render()
+    # Menu is visibly on screen now: only now take exclusive input.
+    for _, handle in ev_devs:
+        grab(handle)
     while True:
         ev = poll()
         if ev == "quit":
