@@ -37,13 +37,15 @@ JS_L_SIDE, JS_R_SIDE = (4, 6), (5, 7)
 EV_FMT = "<iiHHi"
 EV_SIZE = struct.calcsize(EV_FMT)
 EV_KEY = 0x01
-EVDEV_L_SIDE, EVDEV_R_SIDE = (310, 306), (311, 307)  # BTN_TL/TL2, BTN_TR/TR2
-# FN / guide button: jsdev index 16 (input_menu_toggle_btn in RA's
-# autoconfig, "guide" in Kodi's). Its evdev code is board-dependent:
-# confirmed on the R36 Max GO-Super pad as 705 (BTN_TRIGGER_HAPPY2)
-# from rice-debug.log; keep KEY_FN (464) and BTN_GUIDE (699) too.
+EVDEV_L_SIDE, EVDEV_R_SIDE = (310, 314), (311, 315)  # BTN_TL/TL2, BTN_TR/TR2
+# FN / guide button: the odroidgo3-joypad GPIO driver (not USB HID)
+# maps the 17th button F5 to evdev 708 (BTN_TRIGGER_HAPPY5) and
+# jsdev index 16. 705 is Start, 704 is Select, 706/707 are L3/R3;
+# KEY_FN (464) and BTN_GUIDE (699) do not exist for this pad.
+# (705 was watched for weeks by mistake: every "FN" sighting was
+# actually a Start press.)
 JS_FN = 16
-EVDEV_FN = (464, 699, 705)  # KEY_FN, BTN_GUIDE, TRIGGER_HAPPY2
+EVDEV_FN = (708,)  # BTN_TRIGGER_HAPPY5
 # Absolute path: expanduser("~") silently fails (and debug() swallows
 # the error) when HOME is unset, which hid every failure so far.
 DEBUG_LOG = "/home/ark/.config/mupen64plus/rice-debug.log"
