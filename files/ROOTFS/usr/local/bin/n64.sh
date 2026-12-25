@@ -100,26 +100,7 @@ if [[ $1 == standalone-Rice* ]]; then
   pkill -9 -x mupen64plus 2>/dev/null
 fi
 
-if [[ $1 == "standalone-Rice-Menu" ]]; then
-  # Pre-launch menu first: every pad button is bound in-game, so an
-  # in-game trigger always fires a game action, and FN is not
-  # delivered at all. The pre-launch menu is the reliable path;
-  # the supervisor below is only a bonus in-game overlay.
-  if [ -x /home/ark/rice-menu.sh ]; then
-    /home/ark/rice-menu.sh "$game"
-    [ $? -eq 1 ] && exit 0  # Back to EmulationStation
-  fi
-  # In-game menu supervisor: launches Rice and watches for FN/L+R/X
-  # to pause and show the menu (like RetroArch's quick menu).
-  if [ -f /home/ark/rice-watch.py ] && command -v python3 >/dev/null; then
-    printf '%s -> rice-watch.py %s\n' "$(date '+%F %T')" "$game" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
-    exec python3 /home/ark/rice-watch.py "$game"
-  fi
-  printf '%s -> rice-watch unavailable, plain launch\n' "$(date '+%F %T')" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
-  # No supervisor: fall through to plain Rice launch below.
-fi
-
-if [[ $1 == "standalone-Rice" ]] || [[ $1 == "standalone-Rice-Menu" ]]; then
+if [[ $1 == "standalone-Rice" ]]; then
   if [[ $2 == "Widescreen_Aspect" ]]; then
     /opt/mupen64plus/mupen64plus --fullscreen --resolution "${xres}x${yres}" --plugindir /opt/mupen64plus --gfx mupen64plus-video-rice.so --corelib /opt/mupen64plus/libmupen64plus.so.2 --datadir /opt/mupen64plus "$game"
   else
