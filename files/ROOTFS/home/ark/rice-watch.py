@@ -23,8 +23,10 @@ JS_FMT = "<llhBB"
 JS_SIZE = struct.calcsize(JS_FMT)
 EV_BUTTON = 0x01
 BTN_L, BTN_R = 6, 7  # jsdev indices (fallback)
-# evdev (linux/input.h): same udev-style input RetroArch uses.
-EV_FMT = "<llHHi"
+# evdev (linux/input.h): kernel 4.4 uses a 32-bit timeval, so
+# struct input_event is 16 bytes ("<iiHHi"), NOT 24. Parsing 24
+# misaligns every second event (seen in rice-debug.log).
+EV_FMT = "<iiHHi"
 EV_SIZE = struct.calcsize(EV_FMT)
 EV_KEY = 0x01
 EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
@@ -41,6 +43,8 @@ DEBUG_LOG = "/home/ark/.config/mupen64plus/rice-debug.log"
 
 def debug(msg):
     try:
+        if os.path.exists(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > 65536:
+            open(DEBUG_LOG, "w").close()
         with open(DEBUG_LOG, "a") as f:
             f.write("%s watch %s\n" % (time.strftime("%H:%M:%S"), msg))
     except OSError:
@@ -281,9 +285,9 @@ def main():
             for off in range(0, len(data) - size + 1, size):
                 if kind == "ev":
                     _, _, ev_type, num, value = struct.unpack(EV_FMT, data[off:off + size])
-                    debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
                     if ev_type != EV_KEY:
-                        continue
+                        continue  # axes/SYN: no log, no handling
+                    debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
                     if value == 1 and num in EVDEV_FN:
                         fn_pressed = True  # FN: single press opens the menu
                 else:

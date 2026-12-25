@@ -64,8 +64,10 @@ DEBUG_LOG = os.path.join(os.path.expanduser("~"),
 TTY = os.environ.get("RICE_TTY", "/dev/tty1")
 JS_DEVS = [os.environ["RICE_JS_DEV"]] if os.environ.get("RICE_JS_DEV") else [
     f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")]
-# evdev (linux/input.h): struct input_event is 24 bytes on 64-bit.
-EV_FMT = "<llHHi"
+# evdev (linux/input.h): kernel 4.4 uses a 32-bit timeval, so
+# struct input_event is 16 bytes ("<iiHHi"), NOT 24. Parsing 24
+# misaligns every second event (seen in rice-debug.log).
+EV_FMT = "<iiHHi"
 EV_SIZE = struct.calcsize(EV_FMT)
 EV_KEY = 0x01
 BTN_DPAD_UP, BTN_DPAD_DOWN = 544, 545
@@ -132,6 +134,8 @@ class FB:
         # transparent and the menu shows through the game (and vice versa).
         self.al, self.ao = _sysint("alpha_length", 0), _sysint("alpha_offset", 0)
         self.fd = os.open(FB_DEV, os.O_RDWR)
+        debug("fb %dx%d bpp=%d alpha len=%s off=%s dev=%s" % (
+            self.w, self.h, self.bpp, self.al, self.ao, FB_DEV))
         self.buf = bytearray(self.w * self.h * self.bytespp)
         here = os.path.dirname(os.path.abspath(__file__))
         import importlib.util
@@ -185,6 +189,7 @@ class FB:
         got = os.pread(self.fd, self.bytespp, 0)
         if got != test:
             raise OSError("framebuffer write not readable back")
+        debug("fb probe OK (readback matches)")
         self.clear()
 
     def clear(self):
@@ -286,6 +291,7 @@ def main():
         # Framebuffer is proven usable (probe above); no tty fallback:
         # an invisible menu must never take input or act.
         fb.render_menu(items, sel, preset, aspect, os.environ.get("RICE_GAME", "no game"))
+        debug("menu rendered (sel=%d preset=%s aspect=%s)" % (sel, preset, aspect))
 
     def activate():
         nonlocal sel, preset, aspect
