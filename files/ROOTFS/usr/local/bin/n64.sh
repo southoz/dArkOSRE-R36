@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# Launch audit: which branch actually ran (diagnoses "game + ES menu
+# both alive" - if this log is empty, n64.sh was never invoked).
+printf '%s emulator=%s core=%s args=%s\n' "$(date '+%F %T')" "${1:-?}" "${2:-?}" "$*" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
+
 if ! compgen -G "/boot/rk3326-odroidgo*"; then
   xres="$(cat /sys/class/graphics/fb0/modes | grep -o -P '(?<=:).*(?=p-)' | cut -dx -f1)"
   yres="$(cat /sys/class/graphics/fb0/modes | grep -o -P '(?<=:).*(?=p-)' | cut -dx -f2)"
@@ -83,11 +87,13 @@ if [[ $1 == *"standalone"* ]]; then
 fi
 
 if [[ $1 == "standalone-Rice-Menu" ]]; then
-  # In-game menu supervisor: launches Rice and watches for L+R to
+  # In-game menu supervisor: launches Rice and watches for FN/L+R to
   # pause and show the menu (like RetroArch's quick menu).
   if [ -f /home/ark/rice-watch.py ] && command -v python3 >/dev/null; then
+    printf '%s -> rice-watch.py %s\n' "$(date '+%F %T')" "$game" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
     exec python3 /home/ark/rice-watch.py "$game"
   fi
+  printf '%s -> rice-watch unavailable, falling back\n' "$(date '+%F %T')" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
   # Fallback: pre-launch menu only.
   if [ -x /home/ark/rice-menu.sh ]; then
     /home/ark/rice-menu.sh "$game" || exit 0
