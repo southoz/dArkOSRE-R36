@@ -202,7 +202,8 @@ def freeze(proc):
 
 def run_menu(game, preset, aspect):
     env = dict(os.environ, RICE_PRESET=preset, RICE_ASPECT=aspect,
-               RICE_GAME=os.path.basename(game), RICE_IN_GAME="1")
+               RICE_GAME=os.path.basename(game), RICE_IN_GAME="1",
+               SDL_VIDEODRIVER="kmsdrm")
     r = subprocess.run([sys.executable, HERE + "/rice-menu.py"], env=env,
                        capture_output=True, text=True)
     if r.returncode == 2:  # no input device: resume, don't disturb
@@ -271,10 +272,12 @@ def main():
     last_x = 0.0  # monotonic time of previous X press (double-tap)
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    # Triggers: FN (single), any left + any right shoulder held
-    # together (sequential press works; simultaneous may drop one
-    # on this pad), or X double-tap. Start+X was dropped: Start
-    # opens the game's own pause menu, X is mapped in-game.
+    # Triggers: Select+R3 held together (primary: both arrive
+    # reliably on this board, R3 is unbound in Rice; FN 708 never
+    # arrives at all, so the F5 GPIO is likely unwired), FN single
+    # press (bonus only), any left + any right shoulder, or X
+    # double-tap. Start+X was dropped: Start opens the game's own
+    # pause menu, X is mapped in-game.
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -311,6 +314,10 @@ def main():
                         name = "L"
                     elif num in EVDEV_R_SIDE:
                         name = "R"
+                    elif num == 704:  # BTN_TRIGGER_HAPPY1 = Select
+                        name = "select"
+                    elif num == 707:  # BTN_TRIGGER_HAPPY4 = R3
+                        name = "r3"
                     elif num == 307:  # BTN_X
                         name = "x"
                     else:
@@ -326,6 +333,10 @@ def main():
                         name = "L"
                     elif num in JS_R_SIDE:
                         name = "R"
+                    elif num == 12:  # Select
+                        name = "select"
+                    elif num == 15:  # R3
+                        name = "r3"
                     elif num == 2:  # X
                         name = "x"
                     else:
@@ -343,7 +354,9 @@ def main():
                     held.add(name)
                 else:
                     held.discard(name)
-        if fn_pressed or x_double or ({"L", "R"} <= held and combo_armed):
+        if fn_pressed or x_double or (({"L", "R"} <= held
+                                       or {"select", "r3"} <= held)
+                                      and combo_armed):
             combo_armed = False
             debug("trigger: opening menu (fn=%s x_double=%s held=%s)" % (fn_pressed, x_double, sorted(held)))
             frozen = freeze(proc)
@@ -373,7 +386,7 @@ def main():
                                     "--deletesave", game], capture_output=True)
                 stop_gracefully(proc)
                 proc = start_emulator(game, aspect)
-        if not held & {"L", "R"}:
+        if not held & {"L", "R", "select", "r3"}:
             combo_armed = True
     for fd, _, _ in devs:
         try:

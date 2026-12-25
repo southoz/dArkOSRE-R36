@@ -110,7 +110,8 @@ load_state
 if ! command -v python3 >/dev/null || [ ! -f "$(dirname "$0")/rice-menu.py" ]; then
   exit 0  # No UI available: launch with saved cfg.
 fi
-RICE_PRESET="$PRESET" RICE_ASPECT="$ASPECT" RICE_GAME="$(basename "${GAME:-no game}")" \
+SDL_VIDEODRIVER=kmsdrm RICE_PRESET="$PRESET" RICE_ASPECT="$ASPECT" \
+  RICE_GAME="$(basename "${GAME:-no game}")" \
   python3 "$(dirname "$0")/rice-menu.py" > /tmp/rice-menu-action 2>/dev/null
 rc=$?
 [ $rc -eq 2 ] && exit 0   # No input device: launch with saved cfg.

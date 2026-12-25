@@ -1,85 +1,28 @@
 #!/usr/bin/env python3
-"""Joystick-driven pre-launch menu for standalone Mupen64Plus + Rice.
+"""Rice N64 menu (pre-launch and in-game overlay).
 
-dialog/ncurses cannot work here: the pad is not a keyboard, so no
-tty keystrokes ever arrive. Input follows RetroArch instead: RA uses
-input_joypad_driver = "udev", i.e. it reads /dev/input/event* (evdev),
-where the D-pad is always BTN_DPAD_UP/DOWN (544/545) no matter how
-the hardware presents it in the jsdev protocol. We poll evdev the
-same way, stdlib only, and draw to /dev/fb0 (ANSI tty as fallback).
-The old /dev/input/js* polling is kept only as a test fallback.
+Rendering/input: SDL2 via ctypes, SDL_VIDEODRIVER=kmsdrm. The R36 Max
+has no fbdev (pure DRM/KMS), so raw /dev/fb0 writes are never scanned
+out while SDL holds the DRM master; a console/tty menu is a fallback
+only. An SDL2 window takes DRM master like EmulationStation and Rice
+do. The caller must ensure no other SDL process holds the display:
+pre-launch this is the gap between ES and Rice; in-game rice-watch.py
+terminates the emulator first (SIGSTOP does not release DRM master).
 
-Prints one line on exit: "launch <preset> <aspect>" | "fps" |
-"deletesave" | "quit". Exit 2 = no input device found (caller should
-launch with saved settings instead of hanging).
+Prints one line on exit: "launch <preset> <aspect>" | "resume" |
+"fps" | "deletesave" | "quit". Exit 0 = action taken, 1 = quit to
+EmulationStation, 2 = SDL/joystick unavailable (launch with saved
+settings, no side effects).
 """
-import atexit
-import fcntl
+
+import ctypes
+import importlib.util
 import os
-import select
-import time
-import struct
 import sys
+import time
 
-# EVIOCGRAB / EVIOCG...: exclusive input like RetroArch/ES do. Without
-# this, the kernel delivers every pad event to *all* readers (menu,
-# EmulationStation, SDL/Rice) at the same time.
-EVIOCGRAB, EVIOCUNGRAB = 0x4601, 0x4600
-_GRABBED = []
-
-
-def grab(dev):
-    try:
-        fcntl.ioctl(dev.fileno(), EVIOCGRAB, 1)
-        _GRABBED.append(dev)
-    except OSError:
-        pass  # e.g. test FIFOs: grab is best-effort, never fatal
-
-
-def _release_all():
-    for dev in _GRABBED:
-        try:
-            fcntl.ioctl(dev.fileno(), EVIOCUNGRAB, 1)
-        except OSError:
-            pass
-    _GRABBED.clear()
-
-
-atexit.register(_release_all)
-
-# Kernel 4.4 32-bit timeval: sec/usec (ints), value, type, number
-# = 12 bytes. "<llhBB" (20 bytes) misaligned every js event.
-JS_FMT = "<iihBB"  # timeval, value, type, number
-JS_SIZE = struct.calcsize(JS_FMT)
-EV_BUTTON, EV_AXIS = 0x01, 0x02
-# Digital input only. The pad's D-pad may be either buttons (8/9 in
-# es_input.cfg) or a digital hat on axes 4 (X) / 5 (Y) — many of these
-# boards use the hat form, which is why button-only handling failed.
-# Analog stick axes 0-3 are deliberately ignored: they move gradually,
-# while hat axes snap straight to -32767 / 0 / 32767.
-BTN_UP, BTN_DOWN = 8, 9
-BTN_SELECT = (0, 1, 2, 3)  # B, A, Y, X
-HAT_X, HAT_Y = 4, 5
 DEBUG_LOG = os.path.join(os.path.expanduser("~"),
                          ".config/mupen64plus/rice-debug.log")
-
-TTY = os.environ.get("RICE_TTY", "/dev/tty1")
-JS_DEVS = [os.environ["RICE_JS_DEV"]] if os.environ.get("RICE_JS_DEV") else [
-    f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")]
-# evdev (linux/input.h): kernel 4.4 uses a 32-bit timeval, so
-# struct input_event is 16 bytes ("<iiHHi"), NOT 24. Parsing 24
-# misaligns every second event (seen in rice-debug.log).
-EV_FMT = "<iiHHi"
-EV_SIZE = struct.calcsize(EV_FMT)
-EV_KEY = 0x01
-BTN_DPAD_UP, BTN_DPAD_DOWN = 544, 545
-BTN_A, BTN_B, BTN_X, BTN_Y = 304, 305, 307, 308
-EVDEV_KEYS = {BTN_DPAD_UP: "up", BTN_DPAD_DOWN: "down",
-              BTN_A: "select", BTN_X: "select", BTN_B: "select", BTN_Y: "select"}
-EV_DEVS = [os.environ["RICE_EVDEV_DEV"]] if os.environ.get("RICE_EVDEV_DEV") else [
-    "/dev/input/" + n for n in sorted(os.listdir("/dev/input"))
-    if n.startswith("event") and os.path.exists("/dev/input/" + n)] \
-    if os.path.isdir("/dev/input") else []
 
 
 def debug(msg):
@@ -87,7 +30,7 @@ def debug(msg):
         if os.path.exists(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > 65536:
             open(DEBUG_LOG, "w").close()
         with open(DEBUG_LOG, "a") as f:
-            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+            f.write("%s menu %s\n" % (time.strftime("%H:%M:%S"), msg))
     except OSError:
         pass
 
@@ -96,315 +39,343 @@ DESCRIPTIONS = {
     "launch": ("Launch game", "Starts Mupen64Plus + Rice with the preset\nand aspect selected on the left."),
     "performance": ("Performance", "Native-resolution framebuffer, nearest\nmipmaps, fast texture loading.\nCheapest path for weak GPUs."),
     "balanced": ("Balanced", "Validated defaults on the R36 Max:\nbilinear mips, full-resolution\nframebuffer."),
-    "compatibility": ("Compatibility", "No mipmaps, full TMEM emulation,\naccurate texture mapping.\nSlowest, most faithful."),
-    "visual": ("Visual", "Trilinear mipmaps and 32-bit textures.\nPrettiest, if the GPU keeps up."),
+    "compatibility": ("Compatibility", "No mips, full TMEM emulation,\naccurate texture mapping.\nSlowest, most faithful."),
+    "visual": ("Visual", "Trilinear mips and 32-bit textures.\nPrettiest, if the GPU keeps up."),
     "aspect": ("Toggle aspect", "4:3 fit leaves bars top/bottom on the\nsquare panel. Widescreen fills the\npanel and stretches the image."),
     "fps": ("Toggle FPS counter", "Shows the frame rate in-game.\nUseful when a game stutters."),
     "deletesave": ("Delete this game's save", "Deletes only this ROM's save file\n(matched by ROM MD5)."),
     "quit": ("Back to EmulationStation", "Exits without launching the game."),
 }
 
-FB_DEV = os.environ.get("RICE_FB_DEV", "/dev/fb0")
+# Digital input only: D-pad buttons 8/9, face buttons 0-3 (B/A/Y/X),
+# hat on axes 4/5 as fallback. Analog stick axes 0-3 are ignored.
+BTN_UP, BTN_DOWN = 8, 9
+BTN_SELECT = (0, 1, 2, 3)
+HAT_Y = 5
+
+SDL_INIT_VIDEO = 0x20
+SDL_INIT_JOYSTICK = 0x200
+SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1000
+SDL_RENDERER_SOFTWARE = 0x1
+SDL_BLENDMODE_BLEND = 1
+SDL_PIXELFORMAT_ARGB8888 = 0x21020205
+
+EV_KEYDOWN = 0x300
+EV_JOYAXISMOTION = 0x600
+EV_JOYHATMOTION = 0x602
+EV_JOYBUTTONDOWN = 0x603
+
+SDLK_UP, SDLK_DOWN = 1073742041, 1073742044
+SDLK_RETURN, SDLK_ESCAPE, SDLK_Q = 13, 27, 113
 
 
-def _sysint(name, default=None):
-    override = os.environ.get("RICE_FB_" + name.upper())
-    if override:
-        try:
-            return int(override)
-        except ValueError:
-            pass
-    try:
-        return int(open("/sys/class/graphics/fb0/" + name).read().strip())
-    except (OSError, ValueError):
-        return default
+class SDL_Rect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int),
+                ("w", ctypes.c_int), ("h", ctypes.c_int)]
 
 
-class FB:
-    """Minimal direct framebuffer renderer (no SDL needed)."""
+class SDL_Surface(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint), ("format", ctypes.c_void_p),
+                ("w", ctypes.c_int), ("h", ctypes.c_int),
+                ("pitch", ctypes.c_int), ("pixels", ctypes.c_void_p)]
 
+
+def _load_sdl():
+    lib = ctypes.CDLL("libSDL2-2.0.so.0")
+    lib.SDL_Init.restype = ctypes.c_int
+    lib.SDL_CreateWindow.restype = ctypes.c_void_p
+    lib.SDL_CreateWindow.argtypes = [ctypes.c_char_p, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_uint]
+    lib.SDL_CreateRenderer.restype = ctypes.c_void_p
+    lib.SDL_CreateRenderer.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                       ctypes.c_uint]
+    lib.SDL_CreateRGBSurfaceWithFormat.restype = ctypes.c_void_p
+    lib.SDL_CreateRGBSurfaceWithFormat.argtypes = [ctypes.c_uint,
+                                                   ctypes.c_int, ctypes.c_int,
+                                                   ctypes.c_int, ctypes.c_uint]
+    lib.SDL_CreateTextureFromSurface.restype = ctypes.c_void_p
+    lib.SDL_CreateTextureFromSurface.argtypes = [ctypes.c_void_p,
+                                                 ctypes.c_void_p]
+    lib.SDL_GetDisplayBounds.restype = ctypes.c_int
+    lib.SDL_GetDisplayBounds.argtypes = [ctypes.c_int,
+                                         ctypes.POINTER(SDL_Rect)]
+    lib.SDL_NumJoysticks.restype = ctypes.c_int
+    lib.SDL_JoystickOpen.restype = ctypes.c_void_p
+    lib.SDL_JoystickOpen.argtypes = [ctypes.c_int]
+    lib.SDL_PollEvent.restype = ctypes.c_int
+    lib.SDL_PollEvent.argtypes = [ctypes.c_char_p]
+    return lib
+
+
+class Menu:
     def __init__(self):
-        self.w = _sysint("xres"); self.h = _sysint("yres")
-        self.bpp = _sysint("bits_per_pixel")
-        if not self.w or not self.h or self.bpp not in (16, 24, 32):
-            raise OSError("no usable framebuffer")
-        self.bytespp = self.bpp // 8
-        self.rl, self.ro = _sysint("red_length", 8), _sysint("red_offset", 16)
-        self.gl, self.go = _sysint("green_length", 8), _sysint("green_offset", 8)
-        self.bl, self.bo = _sysint("blue_length", 8), _sysint("blue_offset", 0)
-        # ARGB framebuffers: alpha must be opaque or every pixel renders
-        # transparent and the menu shows through the game (and vice versa).
-        self.al, self.ao = _sysint("alpha_length", 0), _sysint("alpha_offset", 0)
-        self.fd = os.open(FB_DEV, os.O_RDWR)
-        debug("fb %dx%d bpp=%d alpha len=%s off=%s dev=%s" % (
-            self.w, self.h, self.bpp, self.al, self.ao, FB_DEV))
-        self.buf = bytearray(self.w * self.h * self.bytespp)
+        self.lib = _load_sdl()
+        if self.lib.SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0:
+            debug("SDL_Init failed: %s" % self.lib.SDL_GetError().decode(
+                errors="replace") if hasattr(self.lib, "SDL_GetError") else
+                "SDL_Init failed")
+            raise OSError("SDL_Init failed")
+        bounds = SDL_Rect()
+        if self.lib.SDL_GetDisplayBounds(0, ctypes.byref(bounds)) != 0 or \
+                bounds.w <= 0:
+            bounds.x, bounds.y, bounds.w, bounds.h = 0, 0, 720, 720
+        self.w, self.h = bounds.w, bounds.h
+        self.win = self.lib.SDL_CreateWindow(
+            b"Rice N64", bounds.x, bounds.y, self.w, self.h,
+            SDL_WINDOW_FULLSCREEN_DESKTOP)
+        if not self.win:
+            raise OSError("SDL_CreateWindow failed (DRM master busy?)")
+        self.rend = self.lib.SDL_CreateRenderer(
+            self.win, -1, SDL_RENDERER_SOFTWARE)
+        if not self.rend:
+            raise OSError("SDL_CreateRenderer failed")
+        if self.lib.SDL_NumJoysticks() <= 0:
+            debug("no SDL joystick")
+            raise OSError("no SDL joystick")
+        if not self.lib.SDL_JoystickOpen(0):
+            raise OSError("SDL_JoystickOpen failed")
         here = os.path.dirname(os.path.abspath(__file__))
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("rice_font", here + "/rice-font.py")
-        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        spec = importlib.util.spec_from_file_location(
+            "rice_font", here + "/rice-font.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
         self.font = mod.FONT
+        self._tex = {}
+        debug("sdl menu %dx%d" % (self.w, self.h))
 
-    def pack(self, rgb):
-        r, g, b = rgb
-        pix = (((r * ((1 << self.rl) - 1) // 255) << self.ro)
-               | ((g * ((1 << self.gl) - 1) // 255) << self.go)
-               | ((b * ((1 << self.bl) - 1) // 255) << self.bo))
-        if self.al:
-            pix |= ((1 << self.al) - 1) << self.ao  # opaque alpha
-        return pix
+    def close(self):
+        try:
+            self.lib.SDL_DestroyRenderer(self.rend)
+            self.lib.SDL_DestroyWindow(self.win)
+            self.lib.SDL_Quit()
+        except Exception:
+            pass
 
+    # -- drawing -----------------------------------------------------
     def rect(self, x, y, w, h, rgb):
-        x0, x1 = max(0, x), min(self.w, x + w)
-        if x1 <= x0:
-            return
-        pix = self.pack(rgb).to_bytes(self.bytespp, "little")
-        row = pix * (x1 - x0)
-        for yy in range(max(0, y), min(self.h, y + h)):
-            i = (yy * self.w + x0) * self.bytespp
-            self.buf[i:i + len(row)] = row
+        self.lib.SDL_SetRenderDrawColor(self.rend, *rgb, 255)
+        self.lib.SDL_RenderFillRect(self.rend, ctypes.byref(SDL_Rect(x, y, w, h)))
+
+    def _text_texture(self, s, scale, rgb):
+        key = (s, scale, rgb)
+        if key in self._tex:
+            return self._tex[key]
+        w = max(1, len(s) * 9 * scale)
+        h = 12 * scale
+        surf = self.lib.SDL_CreateRGBSurfaceWithFormat(
+            0, w, h, 32, SDL_PIXELFORMAT_ARGB8888)
+        if not surf:
+            return None
+        self.lib.SDL_SetSurfaceBlendMode(surf, SDL_BLENDMODE_BLEND)
+        self.lib.SDL_LockSurface(surf)
+        pixels = ctypes.cast(SDL_Surface.from_address(surf).pixels,
+                             ctypes.POINTER(ctypes.c_uint32))
+        color = (255 << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+        for ci, ch in enumerate(s):
+            rows = self.font.get(ch)
+            if not rows:
+                continue
+            for ry in range(12):
+                byte = int(rows[ry * 2:ry * 2 + 2], 16)
+                for rx in range(8):
+                    if byte & (1 << (7 - rx)):
+                        for sy in range(scale):
+                            base = ((ry * scale + sy) * w
+                                    + ci * 9 * scale + rx * scale)
+                            for sx in range(scale):
+                                pixels[base + sx] = color
+        self.lib.SDL_UnlockSurface(surf)
+        tex = self.lib.SDL_CreateTextureFromSurface(self.rend, surf)
+        self.lib.SDL_FreeSurface(surf)
+        self._tex[key] = tex
+        return tex
 
     def text(self, x, y, s, scale=2, rgb=(207, 207, 207)):
-        for ch in s.upper() if False else s:
-            rows = self.font.get(ch)
-            if rows:
-                for ry in range(12):
-                    byte = int(rows[ry * 2:ry * 2 + 2], 16)
-                    for rx in range(8):
-                        if byte & (1 << (7 - rx)):
-                            self.rect(x + rx * scale, y + ry * scale, scale, scale, rgb)
-            x += 9 * scale
-
-    def flush(self):
-        os.pwrite(self.fd, bytes(self.buf), 0)
-
-    def probe(self):
-        """Prove the framebuffer is readable/writable memory we can see.
-
-        If writes cannot be read back, the menu would be invisible while
-        still consuming input and acting (presets, deletesave, launch).
-        Refuse to run in that case: raise, caller exits without grabbing
-        input and without any side effects.
-        """
-        test = self.pack((255, 0, 0)).to_bytes(self.bytespp, "little")
-        os.pwrite(self.fd, test, 0)
-        got = os.pread(self.fd, self.bytespp, 0)
-        if got != test:
-            raise OSError("framebuffer write not readable back")
-        debug("fb probe OK (readback matches)")
-        self.clear()
-
-    def clear(self):
-        """Blacken the framebuffer so no menu frame survives into the game."""
-        self.buf[:] = self.pack((0, 0, 0)).to_bytes(self.bytespp, "little") * (self.w * self.h)
-        self.flush()
+        tex = self._text_texture(s, scale, rgb)
+        if tex:
+            self.lib.SDL_RenderCopy(
+                self.rend, tex, None,
+                ctypes.byref(SDL_Rect(x, y, len(s) * 9 * scale,
+                                      12 * scale)))
 
     def render_menu(self, items, sel, preset, aspect, game):
-        BG, PANEL, HDR = (24, 24, 24), (34, 34, 36), (20, 20, 22)
-        SEL, WHITE, DIM, ACC = (47, 111, 189), (255, 255, 255), (140, 140, 140), (125, 179, 232)
-        self.rect(0, 0, self.w, self.h, BG)
-        self.rect(0, 0, self.w, 52, HDR)
-        self.text(16, 14, "Rice N64  -  %s" % game, 2, WHITE)
+        self.rect(0, 0, self.w, self.h, (24, 24, 24))
+        self.rect(0, 0, self.w, 52, (20, 20, 22))
+        self.text(16, 14, "Rice N64  -  %s" % game, 2, (255, 255, 255))
         left_w = 380 if self.w >= 640 else self.w - 32
-        self.rect(16, 64, left_w, self.h - 96, PANEL)
+        self.rect(16, 64, left_w, self.h - 96, (34, 34, 36))
         for i, (key, label) in enumerate(items):
             if key == "aspect":
-                label = "Toggle aspect (%s)" % ("4:3 fit" if aspect == "43" else "Widescreen")
+                label = "Toggle aspect (%s)" % ("4:3 fit" if aspect == "43"
+                                               else "Widescreen")
             y = 72 + i * 34
             if i == sel:
-                self.rect(16, y - 4, left_w, 30, SEL)
-                self.text(28, y, ("* " if key == preset else "  ") + label, 2, WHITE)
+                self.rect(16, y - 4, left_w, 30, (47, 111, 189))
+                self.text(28, y, ("* " if key == preset else "  ") + label,
+                          2, (255, 255, 255))
             else:
-                self.text(28, y, ("* " if key == preset else "  ") + label, 2, (207, 207, 207))
+                self.text(28, y, ("* " if key == preset else "  ") + label,
+                          2, (207, 207, 207))
         if self.w >= 640:
-            self.rect(412, 64, self.w - 428, self.h - 96, PANEL)
+            self.rect(412, 64, self.w - 428, self.h - 96, (34, 34, 36))
             title, body = DESCRIPTIONS.get(items[sel][0], ("", ""))
-            self.text(428, 80, title, 2, ACC)
+            self.text(428, 80, title, 2, (125, 179, 232))
             yy = 128
             for line in body.split("\n"):
-                self.text(428, yy, line, 2, (207, 207, 207)); yy += 28
+                self.text(428, yy, line, 2, (207, 207, 207))
+                yy += 28
             yy += 20
-            self.text(428, yy, "Preset: %s" % preset, 2, DIM); yy += 28
-            self.text(428, yy, "Aspect: %s" % ("4:3 fit" if aspect == "43" else "Widescreen"), 2, DIM)
-        self.text(16, self.h - 28, "D-pad: move    A/B: select", 2, DIM)
-        self.flush()
+            self.text(428, yy, "Preset: %s" % preset, 2, (140, 140, 140))
+            yy += 28
+            self.text(428, yy, "Aspect: %s" % ("4:3 fit" if aspect == "43"
+                                               else "Widescreen"),
+                      2, (140, 140, 140))
+        self.text(16, self.h - 28, "D-pad: move    A/B: select", 2,
+                  (140, 140, 140))
+        self.lib.SDL_RenderPresent(self.rend)
+        debug("menu rendered (sel=%d preset=%s aspect=%s)"
+              % (sel, preset, aspect))
 
     def render_confirm(self, c, game):
         self.rect(0, 0, self.w, self.h, (24, 24, 24))
         self.rect(60, 240, self.w - 120, 180, (34, 34, 36))
         self.text(80, 264, "Delete save for %s?" % game, 2, (255, 255, 255))
-        self.text(80, 320, "> Yes" if c == 0 else "  Yes", 2, (255, 111, 111) if c == 0 else (207, 207, 207))
-        self.text(80, 356, "> No" if c == 1 else "  No", 2, (255, 255, 255) if c == 1 else (207, 207, 207))
-        self.flush()
+        self.text(80, 320, "> Yes" if c == 0 else "  Yes", 2,
+                  (255, 111, 111) if c == 0 else (207, 207, 207))
+        self.text(80, 356, "> No" if c == 1 else "  No", 2,
+                  (255, 111, 111) if c == 1 else (207, 207, 207))
+        self.lib.SDL_RenderPresent(self.rend)
+
+    # -- input -------------------------------------------------------
+    def poll(self):
+        """Wait for one move/select; return True on select, 'up'/'down'
+        on move, 'quit' on Escape/q."""
+        hat_locked = False
+        while True:
+            buf = ctypes.create_string_buffer(56)
+            if not self.lib.SDL_PollEvent(buf):
+                time.sleep(0.01)
+                continue
+            etype = ctypes.unpack_from("<I", buf.raw, 0)[0]
+            if etype == EV_JOYBUTTONDOWN:
+                button = buf.raw[8]
+                if button == BTN_UP:
+                    return "up"
+                if button == BTN_DOWN:
+                    return "down"
+                if button in BTN_SELECT:
+                    return True
+            elif etype == EV_JOYHATMOTION:
+                value = buf.raw[9]  # 1=up 2=right 4=down 8=left
+                if value & 1 and not hat_locked:
+                    hat_locked = True
+                    return "up"
+                if value & 4 and not hat_locked:
+                    hat_locked = True
+                    return "down"
+                if value == 0:
+                    hat_locked = False
+            elif etype == EV_KEYDOWN:
+                key = ctypes.unpack_from("<I", buf.raw, 16)[0]
+                if key == SDLK_UP:
+                    return "up"
+                if key == SDLK_DOWN:
+                    return "down"
+                if key in (SDLK_RETURN,):
+                    return True
+                if key in (SDLK_ESCAPE, SDLK_Q):
+                    return "quit"
+            # EV_JOYAXISMOTION and everything else ignored: analog
+            # sticks must not move the menu.
 
 
 def main():
-    # RetroArch-style input first: evdev. Only if no event device opens
-    # do we fall back to the jsdev protocol (used by host-side tests).
-    ev_devs, js_devs = [], []
-    for dev in EV_DEVS:
-        try:
-            ev_devs.append((dev, open(dev, "rb", buffering=0)))
-            debug("opened evdev %s" % dev)  # NOT grabbed yet: see below
-        except OSError as e:
-            debug("open evdev %s failed: %s" % (dev, e))
-    if not ev_devs:
-        for dev in JS_DEVS:
-            try:
-                js_devs.append((dev, open(dev, "rb", buffering=0)))
-                debug("opened %s" % dev)
-            except OSError as e:
-                debug("open %s failed: %s" % (dev, e))
-    if not ev_devs and not js_devs:
-        return 2
     try:
-        tty_in = open(TTY, "rb", buffering=0)
-    except OSError:
-        tty_in = None
-    # Fail-safe: prove the framebuffer is visible memory BEFORE taking
-    # any input. If rendering is unusable, exit 2 with no grab, no
-    # side effects: the caller launches/resumes with saved settings.
-    try:
-        fb = FB()
-        fb.probe()
-        atexit.register(fb.clear)  # never leave menu pixels behind
+        menu = Menu()
     except Exception as e:
-        debug("framebuffer unusable: %s" % e)
+        debug("SDL menu unavailable: %s" % e)
         return 2
+    try:
+        preset = os.environ.get("RICE_PRESET", "balanced")
+        aspect = os.environ.get("RICE_ASPECT", "43")
+        in_game = bool(os.environ.get("RICE_IN_GAME"))
+        items = [
+            ("launch", "Restart with new settings" if in_game
+             else "Launch game"),
+        ] + ([("resume", "Resume game")] if in_game else []) + [
+            ("performance", "Performance (fastest)"),
+            ("balanced", "Balanced (default)"),
+            ("compatibility", "Compatibility (slowest)"),
+            ("visual", "Visual (prettiest)"),
+            ("aspect", "Toggle aspect (%s)" % ("4:3 fit" if aspect == "43"
+                                               else "Widescreen")),
+            ("fps", "Toggle FPS counter"),
+            ("deletesave", "Delete this game's save"),
+            ("quit", "Back to EmulationStation"),
+        ]
+        sel = 0
 
-    preset = os.environ.get("RICE_PRESET", "balanced")
-    aspect = os.environ.get("RICE_ASPECT", "43")
-    in_game = bool(os.environ.get("RICE_IN_GAME"))
-    items = [
-        ("launch", "Restart with new settings" if in_game else "Launch game"),
-    ] + ([("resume", "Resume game")] if in_game else []) + [
-        ("performance", "Performance (fastest)"),
-        ("balanced", "Balanced (default)"),
-        ("compatibility", "Compatibility (slowest)"),
-        ("visual", "Visual (prettiest)"),
-        ("aspect", "Toggle aspect (%s)" % ("4:3 fit" if aspect == "43" else "Widescreen")),
-        ("fps", "Toggle FPS counter"),
-        ("deletesave", "Delete this game's save"),
-        ("quit", "Back to EmulationStation"),
-    ]
-    sel = 0
+        def activate():
+            nonlocal sel, preset, aspect
+            key = items[sel][0]
+            if key == "resume":
+                print("resume")
+                return 0
+            if key in ("performance", "balanced", "compatibility", "visual"):
+                preset = key
+            elif key == "aspect":
+                aspect = "wide" if aspect == "43" else "43"
+            elif key == "fps":
+                print("fps")
+                return 0
+            elif key == "deletesave":
+                c = 0
+                while True:
+                    menu.render_confirm(c, os.environ.get("RICE_GAME", ""))
+                    ev = menu.poll()
+                    if ev in ("up", "down"):
+                        c ^= 1
+                    elif ev == "quit":
+                        return 1
+                    elif ev is True:
+                        if c == 0:
+                            print("deletesave")
+                            return 0
+                        break
+            elif key == "quit":
+                print("quit")
+                return 1
+            elif key == "launch":
+                print("launch %s %s" % (preset, aspect))
+                return 0
+            menu.render_menu(items, sel, preset, aspect,
+                             os.environ.get("RICE_GAME", "no game"))
+            return None
 
-    def render():
-        # Framebuffer is proven usable (probe above); no tty fallback:
-        # an invisible menu must never take input or act.
-        fb.render_menu(items, sel, preset, aspect, os.environ.get("RICE_GAME", "no game"))
-        debug("menu rendered (sel=%d preset=%s aspect=%s)" % (sel, preset, aspect))
-
-    def activate():
-        nonlocal sel, preset, aspect
-        key = items[sel][0]
-        if key == "resume":
-            print("resume"); return 0
-        if key in ("performance", "balanced", "compatibility", "visual"):
-            preset = key
-        elif key == "aspect":
-            aspect = "wide" if aspect == "43" else "43"
-        elif key == "fps":
-            print("fps"); return 0
-        elif key == "deletesave":
-            # Confirm sub-screen: same navigation, two choices.
-            c = 0
-            while True:
-                fb.render_confirm(c, os.environ.get("RICE_GAME", ""))
-                ev = poll()
-                if ev in ("up", "down"):
-                    c ^= 1
-                elif ev == "quit":
-                    return 1
-                elif ev is True:
-                    if c == 0:
-                        print("deletesave"); return 0
-                    break
-        elif key == "quit":
-            print("quit"); return 1
-        elif key == "launch":
-            print("launch %s %s" % (preset, aspect)); return 0
-        render()
-        return None
-
-    hat_locked = False  # hat must return to centre before next move
-
-    def poll(confirm=False):
-        """Wait for one move/select; return True on select, 'up'/'down' on move."""
-        nonlocal hat_locked
+        menu.render_menu(items, sel, preset, aspect,
+                         os.environ.get("RICE_GAME", "no game"))
         while True:
-            fds = [f for _, f in ev_devs] + [f for _, f in js_devs] + \
-                  ([tty_in] if tty_in else [])
-            r, _, _ = select.select(fds, [], [], 0.1)
-            for fd in r:
-                if fd in (f for _, f in ev_devs):
-                    # udev-style: key events only; axes/analog ignored.
-                    data = fd.read(EV_SIZE)
-                    if len(data) < EV_SIZE:
-                        time.sleep(0.05)
-                        continue
-                    _, _, ev_type, code, value = struct.unpack(EV_FMT, data)
-                    debug("evdev type=%d code=%d value=%d" % (ev_type, code, value))
-                    if ev_type == EV_KEY and value == 1:  # edge only
-                        action = EVDEV_KEYS.get(code)
-                        if action == "select":
-                            return True
-                        if action:
-                            return action
-                elif fd in (f for _, f in js_devs):
-                    data = fd.read(JS_SIZE)
-                    if len(data) < JS_SIZE:
-                        time.sleep(0.05)  # EOF/short read; never on a real js device
-                        continue
-                    _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
-                    debug("js type=%d num=%d value=%d" % (ev_type, num, value))
-                    if ev_type == EV_BUTTON and value == 1:  # edge only
-                        if num == BTN_UP:
-                            return "up"
-                        if num == BTN_DOWN:
-                            return "down"
-                        if num in BTN_SELECT:
-                            return True
-                    elif ev_type == EV_AXIS and num == HAT_Y:
-                        # Digital hat: snaps to extremes, needs re-centring.
-                        if abs(value) > 10000 and not hat_locked:
-                            hat_locked = True
-                            return "down" if value > 0 else "up"
-                        if abs(value) < 10000:
-                            hat_locked = False
-                    # Analog stick axes (0-3) and hat X (4) ignored on purpose.
-                else:  # keyboard fallback
-                    data = fd.read(16)
-                    if b"\x1b[A" in data or data in (b"w", b"W", b"k", b"K"):
-                        return "up"
-                    if b"\x1b[B" in data or data in (b"s", b"S", b"j", b"J"):
-                        return "down"
-                    if data in (b"\r", b"\n", b" ", b"y", b"Y"):
-                        return True
-                    if data in (b"q", b"Q", b"\x1b"):
-                        return "quit"
-
-    render()
-    # Menu is visibly on screen now: only now take exclusive input.
-    for _, handle in ev_devs:
-        grab(handle)
-    while True:
-        ev = poll()
-        if ev == "quit":
-            print("quit"); return 1
-        if ev == "up":
-            sel = (sel - 1) % len(items); render()
-        elif ev == "down":
-            sel = (sel + 1) % len(items); render()
-        elif ev is True:
-            rc = activate()
-            if rc is not None:
-                return rc
+            ev = menu.poll()
+            if ev == "quit":
+                print("quit")
+                return 1
+            if ev == "up":
+                sel = (sel - 1) % len(items)
+                menu.render_menu(items, sel, preset, aspect,
+                                 os.environ.get("RICE_GAME", "no game"))
+            elif ev == "down":
+                sel = (sel + 1) % len(items)
+                menu.render_menu(items, sel, preset, aspect,
+                                 os.environ.get("RICE_GAME", "no game"))
+            elif ev is True:
+                rc = activate()
+                if rc is not None:
+                    return rc
+    finally:
+        menu.close()
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(1)
+    sys.exit(main())
