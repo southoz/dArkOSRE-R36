@@ -86,6 +86,20 @@ if [[ $1 == *"standalone"* ]]; then
   fi
 fi
 
+if [[ $1 == standalone-Rice* ]]; then
+  # One Rice launch at a time, and never on top of an orphan from a
+  # previous session: without this, ES returning early left a live
+  # game running while a second launch stacked another one on it.
+  exec 9>/tmp/rice-launch.lock
+  if ! flock -n 9; then
+    printf '%s -> Rice already running, refusing second launch\n' "$(date '+%F %T')" >> /home/ark/.config/mupen64plus/n64-launch.log 2>/dev/null
+    exit 0
+  fi
+  pkill -x mupen64plus 2>/dev/null
+  sleep 1
+  pkill -9 -x mupen64plus 2>/dev/null
+fi
+
 if [[ $1 == "standalone-Rice-Menu" ]]; then
   # In-game menu supervisor: launches Rice and watches for FN/L+R to
   # pause and show the menu (like RetroArch's quick menu).

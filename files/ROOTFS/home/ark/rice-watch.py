@@ -33,7 +33,9 @@ EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
 # debug file so the real code can be confirmed on device.
 JS_FN = 16
 EVDEV_FN = (464, 699)  # KEY_FN, BTN_GUIDE
-DEBUG_LOG = os.path.expanduser("~/.config/mupen64plus/rice-debug.log")
+# Absolute path: expanduser("~") silently fails (and debug() swallows
+# the error) when HOME is unset, which hid every failure so far.
+DEBUG_LOG = "/home/ark/.config/mupen64plus/rice-debug.log"
 
 
 def debug(msg):
@@ -204,6 +206,7 @@ def run_menu(game, preset, aspect):
 
 def main():
     game = sys.argv[1]
+    debug("watch start game=%s pid=%d HOME=%s" % (game, os.getpid(), os.environ.get("HOME")))
     # evdev first (RetroArch/udev style), jsdev as fallback.
     ev_dev = os.environ.get("RICE_EVDEV_DEV")
     if not ev_dev and os.path.isdir("/dev/input"):
@@ -220,7 +223,12 @@ def main():
             return proc.wait()
         dev = open(js_dev, "rb", buffering=0)
     else:
-        dev = open(ev_dev, "rb", buffering=0)
+        try:
+            dev = open(ev_dev, "rb", buffering=0)
+            debug("opened evdev %s" % ev_dev)
+        except OSError as e:
+            debug("open evdev %s failed: %s - plain launch, no supervisor" % (ev_dev, e))
+            return start_emulator(game, load_state()[1]).wait()
     held = set()
     combo_armed = True
     preset, aspect = load_state()
