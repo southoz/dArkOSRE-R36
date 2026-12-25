@@ -122,6 +122,9 @@ class FB:
         self.rl, self.ro = _sysint("red_length", 8), _sysint("red_offset", 16)
         self.gl, self.go = _sysint("green_length", 8), _sysint("green_offset", 8)
         self.bl, self.bo = _sysint("blue_length", 8), _sysint("blue_offset", 0)
+        # ARGB framebuffers: alpha must be opaque or every pixel renders
+        # transparent and the menu shows through the game (and vice versa).
+        self.al, self.ao = _sysint("alpha_length", 0), _sysint("alpha_offset", 0)
         self.fd = os.open(FB_DEV, os.O_RDWR)
         self.buf = bytearray(self.w * self.h * self.bytespp)
         here = os.path.dirname(os.path.abspath(__file__))
@@ -132,9 +135,12 @@ class FB:
 
     def pack(self, rgb):
         r, g, b = rgb
-        return (((r * ((1 << self.rl) - 1) // 255) << self.ro)
-                | ((g * ((1 << self.gl) - 1) // 255) << self.go)
-                | ((b * ((1 << self.bl) - 1) // 255) << self.bo))
+        pix = (((r * ((1 << self.rl) - 1) // 255) << self.ro)
+               | ((g * ((1 << self.gl) - 1) // 255) << self.go)
+               | ((b * ((1 << self.bl) - 1) // 255) << self.bo))
+        if self.al:
+            pix |= ((1 << self.al) - 1) << self.ao  # opaque alpha
+        return pix
 
     def rect(self, x, y, w, h, rgb):
         x0, x1 = max(0, x), min(self.w, x + w)
@@ -162,7 +168,7 @@ class FB:
 
     def clear(self):
         """Blacken the framebuffer so no menu frame survives into the game."""
-        self.buf[:] = b"\x00" * len(self.buf)
+        self.buf[:] = self.pack((0, 0, 0)).to_bytes(self.bytespp, "little") * (self.w * self.h)
         self.flush()
 
     def render_menu(self, items, sel, preset, aspect, game):
