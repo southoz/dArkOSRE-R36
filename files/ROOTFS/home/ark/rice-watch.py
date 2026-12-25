@@ -262,13 +262,13 @@ def main():
         return proc.wait()
     held = set()
     combo_armed = True
+    last_x = 0.0  # monotonic time of previous X press (double-tap)
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    # held tracks normalized button names ('L'/'R' shoulder sides,
-    # 'start', 'x'), from evdev and jsdev. Any left + any right
-    # shoulder held together triggers, and so does Start+X (the
-    # shoulder chord was not delivered reliably on device: logs
-    # showed only one shoulder arriving per session).
+    # Triggers: FN (single), any left + any right shoulder held
+    # together (sequential press works; simultaneous may drop one
+    # on this pad), or X double-tap. Start+X was dropped: Start
+    # opens the game's own pause menu, X is mapped in-game.
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -283,7 +283,7 @@ def main():
             break
         if not ready:
             continue
-        fn_pressed = False
+        fn_pressed = x_double = False
         for fd in ready:
             kind = next(k for f, _, k in devs if f == fd)
             try:
@@ -305,8 +305,6 @@ def main():
                         name = "L"
                     elif num in EVDEV_R_SIDE:
                         name = "R"
-                    elif num == 315:  # BTN_START
-                        name = "start"
                     elif num == 307:  # BTN_X
                         name = "x"
                     else:
@@ -322,21 +320,26 @@ def main():
                         name = "L"
                     elif num in JS_R_SIDE:
                         name = "R"
-                    elif num == 13:  # Start
-                        name = "start"
                     elif num == 2:  # X
                         name = "x"
                     else:
                         name = None
+                if name == "x":
+                    if value == 1:
+                        now = time.monotonic()
+                        if now - last_x <= 0.35:
+                            x_double = True
+                        last_x = now
+                    continue
                 if name is None:
                     continue  # only combo buttons matter
                 if value == 1:
                     held.add(name)
                 else:
                     held.discard(name)
-        if (fn_pressed or ({"L", "R"} <= held or {"start", "x"} <= held) and combo_armed):
+        if fn_pressed or x_double or ({"L", "R"} <= held and combo_armed):
             combo_armed = False
-            debug("trigger: opening menu (fn=%s held=%s)" % (fn_pressed, sorted(held)))
+            debug("trigger: opening menu (fn=%s x_double=%s held=%s)" % (fn_pressed, x_double, sorted(held)))
             frozen = freeze(proc)
             action, preset, aspect = run_menu(game, preset, aspect)
             debug("menu returned: action=%s preset=%s aspect=%s frozen=%s" % (action, preset, aspect, frozen))
@@ -364,7 +367,7 @@ def main():
                                     "--deletesave", game], capture_output=True)
                 stop_gracefully(proc)
                 proc = start_emulator(game, aspect)
-        if not held & {"L", "R", "start", "x"}:
+        if not held & {"L", "R"}:
             combo_armed = True
     for fd, _, _ in devs:
         try:
