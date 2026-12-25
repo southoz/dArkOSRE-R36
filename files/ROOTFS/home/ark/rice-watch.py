@@ -12,6 +12,7 @@ Preset/aspect changes need a restart (Rice reads them at launch);
 the menu says so. SRAM is saved on graceful stop.
 """
 import os
+import select
 import signal
 import struct
 import subprocess
@@ -204,35 +205,55 @@ def run_menu(game, preset, aspect):
     return "resume", preset, aspect
 
 
+def _dev_name(path):
+    try:
+        for line in open("/sys/class/input/%s/device/uevent" % os.path.basename(path)):
+            if line.startswith("NAME="):
+                return line[5:].strip().strip('"')
+    except OSError:
+        pass
+    return "?"
+
+
 def main():
     game = sys.argv[1]
     debug("watch start game=%s pid=%d HOME=%s" % (game, os.getpid(), os.environ.get("HOME")))
-    # evdev first (RetroArch/udev style), jsdev as fallback.
-    ev_dev = os.environ.get("RICE_EVDEV_DEV")
-    if not ev_dev and os.path.isdir("/dev/input"):
-        ev_dev = next(("/dev/input/" + n for n in sorted(os.listdir("/dev/input"))
-                       if n.startswith("event") and os.path.exists("/dev/input/" + n)), None)
-    use_evdev = bool(ev_dev)
-    if not use_evdev:
+    # RetroArch/udev style: open ALL /dev/input/event* devices. The pad
+    # is not necessarily event0 (event0 was a keyboard-like device on
+    # device: no events ever arrived, FN never triggered).
+    devs = []  # (fd, path, kind) kind: "ev" or "js"
+    if os.environ.get("RICE_EVDEV_DEV"):
+        candidates = [os.environ["RICE_EVDEV_DEV"]]
+    elif os.path.isdir("/dev/input"):
+        candidates = ["/dev/input/" + n for n in sorted(os.listdir("/dev/input"))
+                      if n.startswith("event") and os.path.exists("/dev/input/" + n)]
+    else:
+        candidates = []
+    for path in candidates:
+        try:
+            devs.append((os.open(path, os.O_RDONLY | os.O_NONBLOCK), path, "ev"))
+            debug("opened evdev %s (%s)" % (path, _dev_name(path)))
+        except OSError as e:
+            debug("open evdev %s failed: %s" % (path, e))
+    if not devs:
         js_dev = os.environ.get("RICE_JS_DEV") or next(
             (f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")),
             None)
-        if not js_dev:
-            # No input device to watch: plain launch, no supervisor.
-            proc = start_emulator(game, load_state()[1])
-            return proc.wait()
-        dev = open(js_dev, "rb", buffering=0)
-    else:
-        try:
-            dev = open(ev_dev, "rb", buffering=0)
-            debug("opened evdev %s" % ev_dev)
-        except OSError as e:
-            debug("open evdev %s failed: %s - plain launch, no supervisor" % (ev_dev, e))
-            return start_emulator(game, load_state()[1]).wait()
+        if js_dev:
+            try:
+                devs.append((os.open(js_dev, os.O_RDONLY | os.O_NONBLOCK), js_dev, "js"))
+                debug("opened jsdev %s" % js_dev)
+            except OSError as e:
+                debug("open jsdev %s failed: %s" % (js_dev, e))
+    if not devs:
+        debug("no input device: plain launch, no supervisor")
+        proc = start_emulator(game, load_state()[1])
+        return proc.wait()
     held = set()
     combo_armed = True
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
+    shoulders = (EVDEV_L, EVDEV_R) if any(k == "ev" for _, _, k in devs) else (BTN_L, BTN_R)
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -241,38 +262,41 @@ def main():
                 proc = EmuProc(adopted)
             else:
                 break
+        try:
+            ready, _, _ = select.select([fd for fd, _, _ in devs], [], [], 0.1)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            continue
         fn_pressed = False
-        if use_evdev:
-            data = dev.read(EV_SIZE)
-            if len(data) < EV_SIZE:
-                time.sleep(0.02)
+        for fd in ready:
+            kind = next(k for f, _, k in devs if f == fd)
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
                 continue
-            _, _, ev_type, num, value = struct.unpack(EV_FMT, data)
-            debug("evdev type=%d code=%d value=%d" % (ev_type, num, value))
-            if ev_type != EV_KEY:
+            except OSError:
                 continue
-            if value == 1 and num in EVDEV_FN:
-                fn_pressed = True  # FN: single press opens the menu
-            if value == 1:
-                held.add(num)
-            else:
-                held.discard(num)
-        else:
-            data = dev.read(JS_SIZE)
-            if len(data) < JS_SIZE:
-                time.sleep(0.02)
-                continue
-            _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
-            debug("js type=%d num=%d value=%d" % (ev_type, num, value))
-            if ev_type != EV_BUTTON:
-                continue
-            if value == 1 and num == JS_FN:
-                fn_pressed = True
-            if value == 1:
-                held.add(num)
-            else:
-                held.discard(num)
-        shoulders = (EVDEV_L, EVDEV_R) if use_evdev else (BTN_L, BTN_R)
+            size = EV_SIZE if kind == "ev" else JS_SIZE
+            for off in range(0, len(data) - size + 1, size):
+                if kind == "ev":
+                    _, _, ev_type, num, value = struct.unpack(EV_FMT, data[off:off + size])
+                    debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
+                    if ev_type != EV_KEY:
+                        continue
+                    if value == 1 and num in EVDEV_FN:
+                        fn_pressed = True  # FN: single press opens the menu
+                else:
+                    _, _, value, ev_type, num = struct.unpack(JS_FMT, data[off:off + size])
+                    debug("js type=%d num=%d value=%d" % (ev_type, num, value))
+                    if ev_type != EV_BUTTON:
+                        continue
+                    if value == 1 and num == JS_FN:
+                        fn_pressed = True
+                if value == 1:
+                    held.add(num)
+                else:
+                    held.discard(num)
         held = held & set(shoulders)  # only L/R matter
         if (fn_pressed or (held >= set(shoulders) and combo_armed)):
             combo_armed = False
@@ -304,6 +328,11 @@ def main():
                 proc = start_emulator(game, aspect)
         if not held & set(shoulders):
             combo_armed = True
+    for fd, _, _ in devs:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return proc.wait()
 
 
