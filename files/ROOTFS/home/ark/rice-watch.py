@@ -264,9 +264,11 @@ def main():
     combo_armed = True
     preset, aspect = load_state()
     proc = start_emulator(game, aspect)
-    # held tracks shoulder *sides* ('L'/'R'), normalized from evdev
-    # and jsdev; any left + any right shoulder held together triggers.
-    shoulders = ("L", "R")
+    # held tracks normalized button names ('L'/'R' shoulder sides,
+    # 'start', 'x'), from evdev and jsdev. Any left + any right
+    # shoulder held together triggers, and so does Start+X (the
+    # shoulder chord was not delivered reliably on device: logs
+    # showed only one shoulder arriving per session).
     while True:
         if proc.poll() is not None:
             adopted = find_mupen_pid()
@@ -299,7 +301,16 @@ def main():
                     debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
                     if value == 1 and num in EVDEV_FN:
                         fn_pressed = True  # FN: single press opens the menu
-                    side = "L" if num in EVDEV_L_SIDE else "R" if num in EVDEV_R_SIDE else None
+                    if num in EVDEV_L_SIDE:
+                        name = "L"
+                    elif num in EVDEV_R_SIDE:
+                        name = "R"
+                    elif num == 315:  # BTN_START
+                        name = "start"
+                    elif num == 307:  # BTN_X
+                        name = "x"
+                    else:
+                        name = None
                 else:
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data[off:off + size])
                     if ev_type != EV_BUTTON:
@@ -307,14 +318,23 @@ def main():
                     debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if value == 1 and num == JS_FN:
                         fn_pressed = True  # FN: single press opens the menu
-                    side = "L" if num in JS_L_SIDE else "R" if num in JS_R_SIDE else None
-                if side is None:
-                    continue  # only shoulders matter for the combo
+                    if num in JS_L_SIDE:
+                        name = "L"
+                    elif num in JS_R_SIDE:
+                        name = "R"
+                    elif num == 13:  # Start
+                        name = "start"
+                    elif num == 2:  # X
+                        name = "x"
+                    else:
+                        name = None
+                if name is None:
+                    continue  # only combo buttons matter
                 if value == 1:
-                    held.add(side)
+                    held.add(name)
                 else:
-                    held.discard(side)
-        if (fn_pressed or (held >= set(shoulders) and combo_armed)):
+                    held.discard(name)
+        if (fn_pressed or ({"L", "R"} <= held or {"start", "x"} <= held) and combo_armed):
             combo_armed = False
             debug("trigger: opening menu (fn=%s held=%s)" % (fn_pressed, sorted(held)))
             frozen = freeze(proc)
@@ -344,7 +364,7 @@ def main():
                                     "--deletesave", game], capture_output=True)
                 stop_gracefully(proc)
                 proc = start_emulator(game, aspect)
-        if not held & set(shoulders):
+        if not held & {"L", "R", "start", "x"}:
             combo_armed = True
     for fd, _, _ in devs:
         try:
