@@ -304,8 +304,10 @@ def main():
         held = held & set(shoulders)  # only L/R matter
         if (fn_pressed or (held >= set(shoulders) and combo_armed)):
             combo_armed = False
+            debug("trigger: opening menu (fn=%s held=%s)" % (fn_pressed, sorted(held)))
             frozen = freeze(proc)
             action, preset, aspect = run_menu(game, preset, aspect)
+            debug("menu returned: action=%s preset=%s aspect=%s frozen=%s" % (action, preset, aspect, frozen))
             if action == "resume" and frozen:
                 proc.send_signal(signal.SIGCONT)
             elif action == "resume":
