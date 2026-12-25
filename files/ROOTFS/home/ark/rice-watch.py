@@ -305,9 +305,13 @@ def main():
             for off in range(0, len(data) - size + 1, size):
                 if kind == "ev":
                     _, _, ev_type, num, value = struct.unpack(EV_FMT, data[off:off + size])
+                    path = next(p for f, p, _ in devs if f == fd)
+                    if path.endswith("event2"):
+                        debug("RAW evdev %s type=%d code=%d value=%d"
+                              % (path, ev_type, num, value))
                     if ev_type != EV_KEY:
-                        continue  # axes/SYN: no log, no handling
-                    debug("evdev %s type=%d code=%d value=%d" % (next(p for f, p, _ in devs if f == fd), ev_type, num, value))
+                        continue  # axes/SYN: logged above, no handling
+                    debug("evdev %s type=%d code=%d value=%d" % (path, ev_type, num, value))
                     if value == 1 and num in EVDEV_FN:
                         fn_pressed = True  # FN: single press opens the menu
                     if num in EVDEV_L_SIDE:
@@ -324,8 +328,9 @@ def main():
                         name = None
                 else:
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data[off:off + size])
+                    debug("RAW js type=%d num=%d value=%d" % (ev_type, num, value))
                     if ev_type != EV_BUTTON:
-                        continue  # axes: no log, no handling
+                        continue  # axes: logged above, no handling
                     debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if value == 1 and num == JS_FN:
                         fn_pressed = True  # FN: single press opens the menu
@@ -359,33 +364,25 @@ def main():
                                       and combo_armed):
             combo_armed = False
             debug("trigger: opening menu (fn=%s x_double=%s held=%s)" % (fn_pressed, x_double, sorted(held)))
-            frozen = freeze(proc)
+            # Stop the emulator first: SIGSTOP does not release the
+            # DRM master, so an SDL2/kmsdrm menu cannot take over
+            # while Rice is merely frozen. Relaunch afterwards.
+            stop_gracefully(proc)
             action, preset, aspect = run_menu(game, preset, aspect)
-            debug("menu returned: action=%s preset=%s aspect=%s frozen=%s" % (action, preset, aspect, frozen))
-            if action == "resume" and frozen:
-                proc.send_signal(signal.SIGCONT)
-            elif action == "resume":
-                # Freeze failed: do not resume a half-running game under
-                # a menu; restart cleanly instead.
-                stop_gracefully(proc)
-                proc = start_emulator(game, aspect)
-            elif action == "quit":
-                stop_gracefully(proc)
+            debug("menu returned: action=%s preset=%s aspect=%s" % (action, preset, aspect))
+            if action == "quit":
                 break
-            elif action in ("restart", "fps", "deletesave"):
-                # Apply via rice-menu.sh, then relaunch.
-                if action == "restart":
-                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
-                                    "--apply", preset, aspect],
-                                   capture_output=True)
-                elif action == "fps":
-                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
-                                    "--toggle-fps"], capture_output=True)
-                elif action == "deletesave":
-                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
-                                    "--deletesave", game], capture_output=True)
-                stop_gracefully(proc)
-                proc = start_emulator(game, aspect)
+            if action == "restart":
+                subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                "--apply", preset, aspect],
+                               capture_output=True)
+            elif action == "fps":
+                subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                "--toggle-fps"], capture_output=True)
+            elif action == "deletesave":
+                subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                "--deletesave", game], capture_output=True)
+            proc = start_emulator(game, aspect)
         if not held & {"L", "R", "select", "r3"}:
             combo_armed = True
     for fd, _, _ in devs:
