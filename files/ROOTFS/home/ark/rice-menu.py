@@ -31,6 +31,117 @@ JS_DEV = os.environ.get("RICE_JS_DEV") or next(
 )
 
 
+DESCRIPTIONS = {
+    "launch": ("Launch game", "Starts Mupen64Plus + Rice with the preset\nand aspect selected on the left."),
+    "performance": ("Performance", "Native-resolution framebuffer, nearest\nmipmaps, fast texture loading.\nCheapest path for weak GPUs."),
+    "balanced": ("Balanced", "Validated defaults on the R36 Max:\nbilinear mips, full-resolution\nframebuffer."),
+    "compatibility": ("Compatibility", "No mipmaps, full TMEM emulation,\naccurate texture mapping.\nSlowest, most faithful."),
+    "visual": ("Visual", "Trilinear mipmaps and 32-bit textures.\nPrettiest, if the GPU keeps up."),
+    "aspect": ("Toggle aspect", "4:3 fit leaves bars top/bottom on the\nsquare panel. Widescreen fills the\npanel and stretches the image."),
+    "fps": ("Toggle FPS counter", "Shows the frame rate in-game.\nUseful when a game stutters."),
+    "deletesave": ("Delete this game's save", "Deletes only this ROM's save file\n(matched by ROM MD5)."),
+    "quit": ("Back to EmulationStation", "Exits without launching the game."),
+}
+
+FB_DEV = os.environ.get("RICE_FB_DEV", "/dev/fb0")
+
+
+def _sysint(name, default=None):
+    try:
+        return int(open("/sys/class/graphics/fb0/" + name).read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+class FB:
+    """Minimal direct framebuffer renderer (no SDL needed)."""
+
+    def __init__(self):
+        self.w = _sysint("xres"); self.h = _sysint("yres")
+        self.bpp = _sysint("bits_per_pixel")
+        if not self.w or not self.h or self.bpp not in (16, 24, 32):
+            raise OSError("no usable framebuffer")
+        self.bytespp = self.bpp // 8
+        self.rl, self.ro = _sysint("red_length", 8), _sysint("red_offset", 16)
+        self.gl, self.go = _sysint("green_length", 8), _sysint("green_offset", 8)
+        self.bl, self.bo = _sysint("blue_length", 8), _sysint("blue_offset", 0)
+        self.fd = os.open(FB_DEV, os.O_RDWR)
+        self.buf = bytearray(self.w * self.h * self.bytespp)
+        here = os.path.dirname(os.path.abspath(__file__))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rice_font", here + "/rice-font.py")
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        self.font = mod.FONT
+
+    def pack(self, rgb):
+        r, g, b = rgb
+        return (((r * ((1 << self.rl) - 1) // 255) << self.ro)
+                | ((g * ((1 << self.gl) - 1) // 255) << self.go)
+                | ((b * ((1 << self.bl) - 1) // 255) << self.bo))
+
+    def rect(self, x, y, w, h, rgb):
+        x0, x1 = max(0, x), min(self.w, x + w)
+        if x1 <= x0:
+            return
+        pix = self.pack(rgb).to_bytes(self.bytespp, "little")
+        row = pix * (x1 - x0)
+        for yy in range(max(0, y), min(self.h, y + h)):
+            i = (yy * self.w + x0) * self.bytespp
+            self.buf[i:i + len(row)] = row
+
+    def text(self, x, y, s, scale=2, rgb=(207, 207, 207)):
+        for ch in s.upper() if False else s:
+            rows = self.font.get(ch)
+            if rows:
+                for ry in range(12):
+                    byte = int(rows[ry * 2:ry * 2 + 2], 16)
+                    for rx in range(8):
+                        if byte & (1 << (7 - rx)):
+                            self.rect(x + rx * scale, y + ry * scale, scale, scale, rgb)
+            x += 9 * scale
+
+    def flush(self):
+        os.pwrite(self.fd, bytes(self.buf), 0)
+
+    def render_menu(self, items, sel, preset, aspect, game):
+        BG, PANEL, HDR = (24, 24, 24), (34, 34, 36), (20, 20, 22)
+        SEL, WHITE, DIM, ACC = (47, 111, 189), (255, 255, 255), (140, 140, 140), (125, 179, 232)
+        self.rect(0, 0, self.w, self.h, BG)
+        self.rect(0, 0, self.w, 52, HDR)
+        self.text(16, 14, "Rice N64  -  %s" % game, 2, WHITE)
+        left_w = 380 if self.w >= 640 else self.w - 32
+        self.rect(16, 64, left_w, self.h - 96, PANEL)
+        for i, (key, label) in enumerate(items):
+            if key == "aspect":
+                label = "Toggle aspect (%s)" % ("4:3 fit" if aspect == "43" else "Widescreen")
+            y = 72 + i * 34
+            if i == sel:
+                self.rect(16, y - 4, left_w, 30, SEL)
+                self.text(28, y, ("* " if key == preset else "  ") + label, 2, WHITE)
+            else:
+                self.text(28, y, ("* " if key == preset else "  ") + label, 2, (207, 207, 207))
+        if self.w >= 640:
+            self.rect(412, 64, self.w - 428, self.h - 96, PANEL)
+            title, body = DESCRIPTIONS.get(items[sel][0], ("", ""))
+            self.text(428, 80, title, 2, ACC)
+            yy = 128
+            for line in body.split("\n"):
+                self.text(428, yy, line, 2, (207, 207, 207)); yy += 28
+            yy += 20
+            self.text(428, yy, "Preset: %s" % preset, 2, DIM); yy += 28
+            self.text(428, yy, "Aspect: %s" % ("4:3 fit" if aspect == "43" else "Widescreen"), 2, DIM)
+        self.text(16, self.h - 28, "D-pad: move    A/B: select", 2, DIM)
+        self.flush()
+
+    def render_confirm(self, c, game):
+        self.rect(0, 0, self.w, self.h, (24, 24, 24))
+        self.rect(60, 240, self.w - 120, 180, (34, 34, 36))
+        self.text(80, 264, "Delete save for %s?" % game, 2, (255, 255, 255))
+        self.text(80, 320, "> Yes" if c == 0 else "  Yes", 2, (255, 111, 111) if c == 0 else (207, 207, 207))
+        self.text(80, 356, "> No" if c == 1 else "  No", 2, (255, 255, 255) if c == 1 else (207, 207, 207))
+        self.flush()
+
+
 def draw(lines, sel):
     out = ["\x1b[H\x1b[2J", "\x1b[?25l"]
     for i, line in enumerate(lines):
@@ -51,6 +162,10 @@ def main():
         tty_in = open(TTY, "rb", buffering=0)
     except OSError:
         tty_in = None
+    try:
+        fb = FB()
+    except Exception:
+        fb = None  # Fall back to ANSI text on /dev/tty1.
 
     preset = os.environ.get("RICE_PRESET", "balanced")
     aspect = os.environ.get("RICE_ASPECT", "43")
@@ -68,6 +183,9 @@ def main():
     sel = 0
 
     def render():
+        if fb:
+            fb.render_menu(items, sel, preset, aspect, os.environ.get("RICE_GAME", "no game"))
+            return
         aspect_label = "4:3 fit" if aspect == "43" else "Widescreen (full panel)"
         lines = ["Rice N64 - %s" % os.environ.get("RICE_GAME", "no game"),
                  "Preset: %s   Aspect: %s" % (preset, aspect_label), ""]
@@ -91,9 +209,12 @@ def main():
             # Confirm sub-screen: same navigation, two choices.
             c = 0
             while True:
-                draw(["Delete save for %s?" % os.environ.get("RICE_GAME", ""),
-                      "", "> Yes" if c == 0 else "  Yes", "> No" if c == 1 else "  No",
-                      "", "D-pad: move    A/B: select"], c)
+                if fb:
+                    fb.render_confirm(c, os.environ.get("RICE_GAME", ""))
+                else:
+                    draw(["Delete save for %s?" % os.environ.get("RICE_GAME", ""),
+                          "", "> Yes" if c == 0 else "  Yes", "> No" if c == 1 else "  No",
+                          "", "D-pad: move    A/B: select"], c)
                 ev = poll()
                 if ev in ("up", "down"):
                     c ^= 1
