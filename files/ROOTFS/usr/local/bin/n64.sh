@@ -83,8 +83,12 @@ if [[ $1 == *"standalone"* ]]; then
 fi
 
 if [[ $1 == "standalone-Rice-Menu" ]]; then
-  # Slim pre-launch UI (dialog on /dev/tty1): presets + aspect, edits
-  # mupen64plus.cfg and writes rice-state. Exit 1 = user cancelled.
+  # In-game menu supervisor: launches Rice and watches for L+R to
+  # pause and show the menu (like RetroArch's quick menu).
+  if [ -f /home/ark/rice-watch.py ] && command -v python3 >/dev/null; then
+    exec python3 /home/ark/rice-watch.py "$game"
+  fi
+  # Fallback: pre-launch menu only.
   if [ -x /home/ark/rice-menu.sh ]; then
     /home/ark/rice-menu.sh "$game" || exit 0
     ASPECT=43

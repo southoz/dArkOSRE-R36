@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Joystick-driven pre-launch menu for standalone Mupen64Plus + Rice.
 
-dialog/ncurses cannot work here: the R36 Max D-pad/buttons are a
-joystick (/dev/input/js0), not a keyboard, so no tty keystrokes ever
-arrive. This reads the raw joystick protocol (stdlib only) and draws
-ANSI text to /dev/tty1. USB keyboards are also accepted as a fallback.
+dialog/ncurses cannot work here: the pad is not a keyboard, so no
+tty keystrokes ever arrive. Input follows RetroArch instead: RA uses
+input_joypad_driver = "udev", i.e. it reads /dev/input/event* (evdev),
+where the D-pad is always BTN_DPAD_UP/DOWN (544/545) no matter how
+the hardware presents it in the jsdev protocol. We poll evdev the
+same way, stdlib only, and draw to /dev/fb0 (ANSI tty as fallback).
+The old /dev/input/js* polling is kept only as a test fallback.
 
 Prints one line on exit: "launch <preset> <aspect>" | "fps" |
 "deletesave" | "quit". Exit 2 = no input device found (caller should
@@ -33,6 +36,18 @@ DEBUG_LOG = os.path.join(os.path.expanduser("~"),
 TTY = os.environ.get("RICE_TTY", "/dev/tty1")
 JS_DEVS = [os.environ["RICE_JS_DEV"]] if os.environ.get("RICE_JS_DEV") else [
     f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")]
+# evdev (linux/input.h): struct input_event is 24 bytes on 64-bit.
+EV_FMT = "<llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+EV_KEY = 0x01
+BTN_DPAD_UP, BTN_DPAD_DOWN = 544, 545
+BTN_A, BTN_B, BTN_X, BTN_Y = 304, 305, 307, 308
+EVDEV_KEYS = {BTN_DPAD_UP: "up", BTN_DPAD_DOWN: "down",
+              BTN_A: "select", BTN_X: "select", BTN_B: "select", BTN_Y: "select"}
+EV_DEVS = [os.environ["RICE_EVDEV_DEV"]] if os.environ.get("RICE_EVDEV_DEV") else [
+    "/dev/input/" + n for n in sorted(os.listdir("/dev/input"))
+    if n.startswith("event") and os.path.exists("/dev/input/" + n)] \
+    if os.path.isdir("/dev/input") else []
 
 
 def debug(msg):
@@ -166,14 +181,23 @@ def draw(lines, sel):
 
 
 def main():
-    js_devs = []
-    for dev in JS_DEVS:
+    # RetroArch-style input first: evdev. Only if no event device opens
+    # do we fall back to the jsdev protocol (used by host-side tests).
+    ev_devs, js_devs = [], []
+    for dev in EV_DEVS:
         try:
-            js_devs.append((dev, open(dev, "rb", buffering=0)))
-            debug("opened %s" % dev)
+            ev_devs.append((dev, open(dev, "rb", buffering=0)))
+            debug("opened evdev %s" % dev)
         except OSError as e:
-            debug("open %s failed: %s" % (dev, e))
-    if not js_devs:
+            debug("open evdev %s failed: %s" % (dev, e))
+    if not ev_devs:
+        for dev in JS_DEVS:
+            try:
+                js_devs.append((dev, open(dev, "rb", buffering=0)))
+                debug("opened %s" % dev)
+            except OSError as e:
+                debug("open %s failed: %s" % (dev, e))
+    if not ev_devs and not js_devs:
         return 2
     try:
         tty_in = open(TTY, "rb", buffering=0)
@@ -258,16 +282,31 @@ def main():
         """Wait for one move/select; return True on select, 'up'/'down' on move."""
         nonlocal hat_locked
         while True:
-            fds = [f for _, f in js_devs] + ([tty_in] if tty_in else [])
+            fds = [f for _, f in ev_devs] + [f for _, f in js_devs] + \
+                  ([tty_in] if tty_in else [])
             r, _, _ = select.select(fds, [], [], 0.1)
             for fd in r:
-                if fd in (f for _, f in js_devs):
+                if fd in (f for _, f in ev_devs):
+                    # udev-style: key events only; axes/analog ignored.
+                    data = fd.read(EV_SIZE)
+                    if len(data) < EV_SIZE:
+                        time.sleep(0.05)
+                        continue
+                    _, _, ev_type, code, value = struct.unpack(EV_FMT, data)
+                    debug("evdev type=%d code=%d value=%d" % (ev_type, code, value))
+                    if ev_type == EV_KEY and value == 1:  # edge only
+                        action = EVDEV_KEYS.get(code)
+                        if action == "select":
+                            return True
+                        if action:
+                            return action
+                elif fd in (f for _, f in js_devs):
                     data = fd.read(JS_SIZE)
                     if len(data) < JS_SIZE:
                         time.sleep(0.05)  # EOF/short read; never on a real js device
                         continue
                     _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
-                    debug("ev type=%d num=%d value=%d" % (ev_type, num, value))
+                    debug("js type=%d num=%d value=%d" % (ev_type, num, value))
                     if ev_type == EV_BUTTON and value == 1:  # edge only
                         if num == BTN_UP:
                             return "up"

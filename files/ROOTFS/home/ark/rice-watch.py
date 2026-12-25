@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Supervisor for standalone-Rice: in-game menu via L+R combo.
+
+Rice has no in-game menu, but the pad's L+R (buttons 6 and 7) is not
+bound to any core hotkey. This watches /dev/input/js0; on L+R it
+freezes the emulator (SIGSTOP), runs rice-menu.py as an overlay,
+then resumes (SIGCONT) or restarts the emulator with new settings.
+
+Usage: rice-watch.py <game-path>
+Preset/aspect changes need a restart (Rice reads them at launch);
+the menu says so. SRAM is saved on graceful stop.
+"""
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+JS_FMT = "<llhBB"
+JS_SIZE = struct.calcsize(JS_FMT)
+EV_BUTTON = 0x01
+BTN_L, BTN_R = 6, 7  # jsdev indices (fallback)
+# evdev (linux/input.h): same udev-style input RetroArch uses.
+EV_FMT = "<llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+EV_KEY = 0x01
+EVDEV_L, EVDEV_R = 310, 311  # BTN_TL, BTN_TR
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = os.path.join(os.path.expanduser("~"), ".config/mupen64plus/mupen64plus.cfg")
+STATE = CFG[:-4] + "-state" if False else os.path.join(
+    os.path.dirname(CFG), "rice-state")
+
+
+def load_state():
+    preset, aspect = "balanced", "43"
+    try:
+        for line in open(STATE):
+            k, _, v = line.strip().partition("=")
+            if k == "PRESET" and v in ("performance", "balanced", "compatibility", "visual"):
+                preset = v
+            if k == "ASPECT" and v in ("43", "wide"):
+                aspect = v
+    except OSError:
+        pass
+    return preset, aspect
+
+
+def resolution(aspect):
+    try:
+        modes = open("/sys/class/graphics/fb0/modes").read()
+        res = modes.split(":", 1)[1].split("p-")[0]
+        xres, yres = map(int, res.split("x"))
+    except Exception:
+        xres, yres = 720, 720
+    if aspect == "wide":
+        return "%dx%d" % (xres, yres)
+    if xres * 3 < yres * 4:
+        return "%dx%d" % (xres, xres * 3 // 4)
+    return "%dx%d" % (yres * 4 // 3, yres)
+
+
+def start_emulator(game, aspect):
+    return subprocess.Popen([
+        "/opt/mupen64plus/mupen64plus", "--fullscreen",
+        "--resolution", resolution(aspect),
+        "--plugindir", "/opt/mupen64plus",
+        "--gfx", "mupen64plus-video-rice.so",
+        "--corelib", "/opt/mupen64plus/libmupen64plus.so.2",
+        "--datadir", "/opt/mupen64plus", game])
+
+
+def stop_gracefully(proc):
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def run_menu(game, preset, aspect):
+    env = dict(os.environ, RICE_PRESET=preset, RICE_ASPECT=aspect,
+               RICE_GAME=os.path.basename(game), RICE_IN_GAME="1")
+    r = subprocess.run([sys.executable, HERE + "/rice-menu.py"], env=env,
+                       capture_output=True, text=True)
+    if r.returncode == 2:  # no input device: resume, don't disturb
+        return "resume", preset, aspect
+    if r.returncode == 1 or not r.stdout.strip():
+        return "quit", preset, aspect
+    parts = r.stdout.split()
+    if parts[0] == "resume":
+        return "resume", preset, aspect
+    if parts[0] == "launch" and len(parts) >= 3:
+        return "restart", parts[1], parts[2]
+    if parts[0] in ("fps", "deletesave"):
+        return parts[0], preset, aspect
+    return "resume", preset, aspect
+
+
+def main():
+    game = sys.argv[1]
+    # evdev first (RetroArch/udev style), jsdev as fallback.
+    ev_dev = os.environ.get("RICE_EVDEV_DEV")
+    if not ev_dev and os.path.isdir("/dev/input"):
+        ev_dev = next(("/dev/input/" + n for n in sorted(os.listdir("/dev/input"))
+                       if n.startswith("event") and os.path.exists("/dev/input/" + n)), None)
+    use_evdev = bool(ev_dev)
+    if not use_evdev:
+        js_dev = os.environ.get("RICE_JS_DEV") or next(
+            (f"/dev/input/js{i}" for i in range(4) if os.path.exists(f"/dev/input/js{i}")),
+            None)
+        if not js_dev:
+            # No input device to watch: plain launch, no supervisor.
+            proc = start_emulator(game, load_state()[1])
+            return proc.wait()
+        dev = open(js_dev, "rb", buffering=0)
+    else:
+        dev = open(ev_dev, "rb", buffering=0)
+    held = set()
+    combo_armed = True
+    preset, aspect = load_state()
+    proc = start_emulator(game, aspect)
+    while proc.poll() is None:
+        if use_evdev:
+            data = dev.read(EV_SIZE)
+            if len(data) < EV_SIZE:
+                time.sleep(0.02)
+                continue
+            _, _, ev_type, num, value = struct.unpack(EV_FMT, data)
+            if ev_type != EV_KEY:
+                continue
+            if value == 1:
+                held.add(num)
+            else:
+                held.discard(num)
+        else:
+            data = dev.read(JS_SIZE)
+            if len(data) < JS_SIZE:
+                time.sleep(0.02)
+                continue
+            _, _, value, ev_type, num = struct.unpack(JS_FMT, data)
+            if ev_type != EV_BUTTON:
+                continue
+            if value == 1:
+                held.add(num)
+            else:
+                held.discard(num)
+        shoulders = (EVDEV_L, EVDEV_R) if use_evdev else (BTN_L, BTN_R)
+        held = held & set(shoulders)  # only L/R matter
+        if held >= set(shoulders) and combo_armed:
+            combo_armed = False
+            proc.send_signal(signal.SIGSTOP)
+            action, preset, aspect = run_menu(game, preset, aspect)
+            if action == "resume":
+                proc.send_signal(signal.SIGCONT)
+            elif action == "quit":
+                stop_gracefully(proc)
+                break
+            elif action in ("restart", "fps", "deletesave"):
+                # Apply via rice-menu.sh, then relaunch.
+                if action == "restart":
+                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                    "--apply", preset, aspect],
+                                   capture_output=True)
+                elif action == "fps":
+                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                    "--toggle-fps"], capture_output=True)
+                elif action == "deletesave":
+                    subprocess.run(["/bin/bash", HERE + "/rice-menu.sh",
+                                    "--deletesave", game], capture_output=True)
+                stop_gracefully(proc)
+                proc = start_emulator(game, aspect)
+        if not held & set(shoulders):
+            combo_armed = True
+    return proc.wait()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)

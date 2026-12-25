@@ -79,6 +79,28 @@ if [ "${1:-}" = "--apply" ]; then
   apply_preset "$PRESET"; save_state; exit $?
 fi
 
+if [ "${1:-}" = "--toggle-fps" ]; then
+  [ -f "$CFG" ] || exit 1
+  grep -q '^ShowFPS = True' "$CFG" && set_cfg Video-Rice ShowFPS False || set_cfg Video-Rice ShowFPS True
+  exit $?
+fi
+
+if [ "${1:-}" = "--deletesave" ]; then
+  # Rice saves live in /roms/n64 (SaveSRAMPath); names are
+  # "<goodname[:32]>-<native-MD5>.<ext>". Match only this ROM:
+  # native MD5, with .v64/.n64 2-byte word-swapped first.
+  md5=$(python3 -c 'import hashlib,struct,sys
+d=bytearray(open(sys.argv[1],"rb").read())
+if d[:4]==bytes.fromhex("40801237"):
+    d=bytearray(struct.unpack("<%dH"%(len(d)//2), d[:len(d)//2*2]))
+print(hashlib.md5(bytes(d)).hexdigest().upper())' "$2" 2>/dev/null)
+  if [ -n "$md5" ]; then
+    dir="/roms/n64"; [ -d "$dir" ] || dir="$(dirname "$2")"
+    rm -f "$dir"/*-"$md5".sra "$dir"/*-"$md5".eep "$dir"/*-"$md5".mpk "$dir"/*-"$md5".fla 2>/dev/null
+  fi
+  exit 0
+fi
+
 # Interactive UI: rice-menu.py reads the digital D-pad/buttons directly
 # from /dev/input/js0 (dialog/ncurses is keyboard-only, so the pad
 # never produced input). It prints one action line on exit.
