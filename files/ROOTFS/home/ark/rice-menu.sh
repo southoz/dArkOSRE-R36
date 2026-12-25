@@ -79,53 +79,42 @@ if [ "${1:-}" = "--apply" ]; then
   apply_preset "$PRESET"; save_state; exit $?
 fi
 
+# Interactive UI: rice-menu.py reads the digital D-pad/buttons directly
+# from /dev/input/js0 (dialog/ncurses is keyboard-only, so the pad
+# never produced input). It prints one action line on exit.
 GAME="${1:-}"
 [ -f "$CFG" ] || exit 1
-command -v dialog >/dev/null || exit 0   # No UI available: launch with saved cfg.
 load_state
-export TERM="${TERM:-linux}"
-TTY=/dev/tty1
-
-while :; do
-  case "$PRESET" in
-    performance)  preset_label="Performance (fastest)";;
-    balanced)     preset_label="Balanced (default)";;
-    compatibility) preset_label="Compatibility (slowest)";;
-    visual)       preset_label="Visual (prettiest)";;
-  esac
-  aspect_label="4:3 fit"; [ "$ASPECT" = wide ] && aspect_label="Widescreen (full panel)"
-  choice=$(dialog --clear --backtitle "Rice N64 - $(basename "${GAME:-no game}")" \
-    --title "Rice settings" --menu "Preset: $preset_label\nAspect: $aspect_label\n\nPick a preset, then Launch. ESC/Back quits." \
-    16 58 9 \
-    launch "Launch game" \
-    performance "Performance (fastest)" \
-    balanced "Balanced (default)" \
-    compatibility "Compatibility (slowest)" \
-    visual "Visual (prettiest)" \
-    aspect "Toggle aspect (now: $aspect_label)" \
-    fps "Toggle FPS counter" \
-    deletesave "Delete this game's save" 2>&1 >/dev/tty1) || exit 1
-  case "$choice" in
-    launch) apply_preset "$PRESET"; save_state; exit 0 ;;
-    performance|balanced|compatibility|visual) PRESET="$choice" ;;
-    aspect) [ "$ASPECT" = 43 ] && ASPECT=wide || ASPECT=43 ;;
-    fps)    grep -q '^ShowFPS = True' "$CFG" && set_cfg Video-Rice ShowFPS False || set_cfg Video-Rice ShowFPS True ;;
-    deletesave)
-      if [ -n "$GAME" ] && dialog --yesno "Delete the save for $(basename "$GAME")? This cannot be undone." 8 58 2>&1 >/dev/tty1; then
-        # Rice saves live in /roms/n64 (SaveSRAMPath); names are
-        # "<goodname[:32]>-<native-MD5>.<ext>". Match only this ROM:
-        # native MD5, with .v64/.n64 2-byte word-swapped first.
-        md5=$(python3 -c 'import hashlib,struct,sys
+if ! command -v python3 >/dev/null || [ ! -f "$(dirname "$0")/rice-menu.py" ]; then
+  exit 0  # No UI available: launch with saved cfg.
+fi
+RICE_PRESET="$PRESET" RICE_ASPECT="$ASPECT" RICE_GAME="$(basename "${GAME:-no game}")" \
+  python3 "$(dirname "$0")/rice-menu.py" > /tmp/rice-menu-action 2>/dev/null
+rc=$?
+[ $rc -eq 2 ] && exit 0   # No input device: launch with saved cfg.
+[ $rc -eq 1 ] && exit 1   # Back to EmulationStation.
+read -r action preset aspect < /tmp/rice-menu-action 2>/dev/null
+case "$action" in
+  launch)
+    [ -n "$preset" ] && PRESET="$preset"
+    [ -n "$aspect" ] && ASPECT="$aspect"
+    apply_preset "$PRESET"; save_state; exit 0 ;;
+  fps)
+    grep -q '^ShowFPS = True' "$CFG" && set_cfg Video-Rice ShowFPS False || set_cfg Video-Rice ShowFPS True
+    exit 0 ;;
+  deletesave)
+    # Rice saves live in /roms/n64 (SaveSRAMPath); names are
+    # "<goodname[:32]>-<native-MD5>.<ext>". Match only this ROM:
+    # native MD5, with .v64/.n64 2-byte word-swapped first.
+    md5=$(python3 -c 'import hashlib,struct,sys
 d=bytearray(open(sys.argv[1],"rb").read())
 if d[:4]==bytes.fromhex("40801237"):
     d=bytearray(struct.unpack("<%dH"%(len(d)//2), d[:len(d)//2*2]))
 print(hashlib.md5(bytes(d)).hexdigest().upper())' "$GAME" 2>/dev/null)
-        if [ -n "$md5" ]; then
-          dir="/roms/n64"; [ -d "$dir" ] || dir="$(dirname "$GAME")"
-          rm -f "$dir"/*-"$md5".sra "$dir"/*-"$md5".eep "$dir"/*-"$md5".mpk "$dir"/*-"$md5".fla 2>/dev/null
-        else
-          dialog --msgbox "python3 unavailable: save not deleted." 6 48 2>&1 >/dev/tty1
-        fi
-      fi ;;
-  esac
-done
+    if [ -n "$md5" ]; then
+      dir="/roms/n64"; [ -d "$dir" ] || dir="$(dirname "$GAME")"
+      rm -f "$dir"/*-"$md5".sra "$dir"/*-"$md5".eep "$dir"/*-"$md5".mpk "$dir"/*-"$md5".fla 2>/dev/null
+    fi
+    exit 0 ;;
+  *) exit 0 ;;
+esac
